@@ -1,250 +1,95 @@
-import { resolveStepCache } from '../step-cache';
-import type {
-  DeepReadonly,
-  Effect,
-  Evidence,
-  Mapxel,
-  Model,
-  PopulationGroup,
-  Rule,
-} from '../types';
-import { crowns, personMonths } from '../units';
-import { delta, isLand, read } from './helpers';
+import type { Effect, Mapxel, Rule } from '../types';
+import { isLand, read } from './helpers';
 
-type EventRandom = (cell: number, channel?: string) => number;
+type EventField = 'crime' | 'pollution' | 'foodSecurity' | 'waterStress' | 'happiness' | 'health';
+type EventThreshold = Readonly<{
+  property: string;
+  field: EventField;
+  label: string;
+  direction: 'above' | 'below';
+  warning: number;
+  critical: number;
+}>;
 
-type EventOutcomes = {
-  candidates: readonly DeepReadonly<Mapxel>[];
-  violentCrime?: { cell: DeepReadonly<Mapxel>; chance: number };
-  festival?: { cell: DeepReadonly<Mapxel>; chance: number };
-  drought?: { farm: DeepReadonly<Mapxel>; affected: readonly DeepReadonly<Mapxel>[] };
-};
+export const EVENT_THRESHOLDS = {
+  repeatAfterMonths: 6,
+  monitors: [
+    { property: 'society.crime', field: 'crime', label: 'Crime', direction: 'above', warning: 0.35, critical: 0.5 },
+    { property: 'environment.pollution', field: 'pollution', label: 'Pollution', direction: 'above', warning: 0.3, critical: 0.5 },
+    { property: 'economy.foodSecurity', field: 'foodSecurity', label: 'Food access', direction: 'below', warning: 0.85, critical: 0.6 },
+    { property: 'environment.waterStress', field: 'waterStress', label: 'Water stress', direction: 'above', warning: 0.3, critical: 0.6 },
+    { property: 'society.happiness', field: 'happiness', label: 'Wellbeing', direction: 'below', warning: 0.55, critical: 0.35 },
+    { property: 'health.access', field: 'health', label: 'Health access', direction: 'below', warning: 0.5, critical: 0.3 },
+  ] satisfies readonly EventThreshold[],
+} as const;
 
-function violentCrimeChance(cell: DeepReadonly<Mapxel>): number {
-  return 0.05 + cell.crime * 0.8;
+function triggeredLevel(
+  monitor: EventThreshold,
+  value: number,
+): { level: 'WARNING' | 'CRITICAL'; threshold: number } | undefined {
+  if (monitor.direction === 'above') {
+    if (value >= monitor.critical) return { level: 'CRITICAL', threshold: monitor.critical };
+    if (value >= monitor.warning) return { level: 'WARNING', threshold: monitor.warning };
+  } else {
+    if (value <= monitor.critical) return { level: 'CRITICAL', threshold: monitor.critical };
+    if (value <= monitor.warning) return { level: 'WARNING', threshold: monitor.warning };
+  }
+  return undefined;
 }
 
-function eventOutcomes(
-  model: DeepReadonly<Model>,
-  random: EventRandom,
-  lastEvents: Readonly<Record<string, number>>,
-): EventOutcomes {
-  const candidates = model.cells.filter(isLand);
-  const choose = (channel: string) => {
-    const index = Math.floor(random(-1, channel) * candidates.length);
-    return candidates[index];
-  };
-
-  const crime = choose('crime-place');
-  const crimeChance = violentCrimeChance(crime);
-  const crimeCooldownElapsed = model.tick - (lastEvents.violentCrime ?? -12) >= 5;
-  const violentCrime = crimeCooldownElapsed && random(-1, 'crime-roll') < crimeChance
-    ? { cell: crime, chance: crimeChance }
-    : undefined;
-
-  const sport = choose('sport-place');
-  const festivalChance = 0.12 + sport.sportsInterest * 0.35;
-  const festivalCooldownElapsed = model.tick - (lastEvents.festival ?? -12) >= 4;
-  const festival = festivalCooldownElapsed && random(-1, 'sport-roll') < festivalChance
-    ? { cell: sport, chance: festivalChance }
-    : undefined;
-
-  const farm = choose('weather-place');
-  const droughtCooldownElapsed = model.tick - (lastEvents.drought ?? -12) >= 9;
-  const drought = droughtCooldownElapsed && random(-1, 'weather-roll') < 0.1
-    ? { farm, affected: candidates.filter(cell => cell.region === farm.region) }
-    : undefined;
-
-  return { candidates, violentCrime, festival, drought };
+function thresholdKey(cell: Mapxel, property: string, level: string): string {
+  return `threshold:${cell.id}:${property}:${level}`;
 }
 
-/** Exogenous and local world events alter places and create the event record. */
-// [I] EVENT-WATER-RECOVERY1
+/** Structured alerts are deterministic observations; they never alter simulation state. */
+// [I] EVENT-THRESHOLDS1
 // [I] EVENT-CRIME1
-// [I] EVENT-FESTIVAL1
-// [I] EVENT-FESTIVAL-EFFECT1
-// [I] EVENT-DROUGHT1
-// [I] EVENT-DROUGHT-EFFECT1
+// [I] EVENT-POLLUTION1
+// [I] EVENT-FOOD1
+// [I] EVENT-WATER1
+// [I] EVENT-WELLBEING1
+// [I] EVENT-HEALTH1
 export const eventRule: Rule = {
   id: 'stories.events',
   direction: 'mapxel-to-mapxel',
-  randomNamespace: 'stories.events',
   phase: 'events',
-  description: 'Seeded risk-conditioned events alter world state; population experience is handled separately.',
-  run({ model, cache, random, lastEvents }) {
-    const peopleCache = resolveStepCache(model, cache);
+  description: 'Deterministic property thresholds create structured alerts without changing world state.',
+  run({ model, lastEvents }) {
     const effects: Effect[] = [];
-    const outcomes = eventOutcomes(model, random, lastEvents);
+    for (const cell of model.cells) {
+      if (!isLand(cell)) continue;
 
-    for (const cell of outcomes.candidates) {
-      if (cell.waterStress > 0) effects.push(delta(cell, 'waterStress', -cell.waterStress * 0.35));
-    }
+      for (const monitor of EVENT_THRESHOLDS.monitors) {
+        const value = cell[monitor.field];
+        const trigger = triggeredLevel(monitor, value);
+        if (!trigger) continue;
 
-    if (outcomes.violentCrime) {
-      const crime = outcomes.violentCrime.cell;
-      const evidence: Evidence = {
-        title: `A violent crime shakes ${crime.name}`,
-        detail: `This stochastic event occurred with a ${(outcomes.violentCrime.chance * 100).toFixed(1)}% chance this month. Local crime risk influenced that chance; policy did not make the event inevitable.`,
-        cells: [crime.id],
-        reads: [read(crime, 'crime', 'Local crime risk')],
-        parents: ['policy:spending:police'],
-      };
-      effects.push({
-        kind: 'event',
-        key: 'violentCrime',
-        evidence,
-        article: {
-          category: 'dispatch',
-          headline: 'A quiet street, a national conversation',
-          body: `A violent assault in ${crime.name} has shaken the Commonwealth. Residents are asking whether their streets are safe. The incident has lowered morale locally and, more slightly, across the country.`,
-          voice: 'Mira Vale · Public affairs',
-          cell: crime.id,
-          tone: 'bad',
-        },
-      });
-    }
+        const key = thresholdKey(cell, monitor.property, trigger.level);
+        const lastTriggered = lastEvents[key] ?? -EVENT_THRESHOLDS.repeatAfterMonths;
+        if (model.tick - lastTriggered < EVENT_THRESHOLDS.repeatAfterMonths) continue;
 
-    if (outcomes.festival) {
-      const sport = outcomes.festival.cell;
-      const evidence: Evidence = {
-        title: `${sport.name} hosts a local cup`,
-        detail: 'Sports interest raises the probability of a tournament. Visiting supporters increase local spending and enthusiasm; the boost fades toward ordinary demand over time.',
-        cells: [sport.id],
-        reads: [read(sport, 'sportsInterest', 'Sports interest')],
-        parents: [`${sport.id}:subsidy:sports`, 'policy:spending:culture'],
-      };
-      effects.push(
-        {
-          kind: 'event',
-          key: 'festival',
-          evidence,
-          article: {
-            category: 'culture',
-            headline: 'For one afternoon, everyone agrees on something',
-            body: `The ${sport.name} cup brought a full touchline, visiting fans, and a rare truce in local arguments. “Even the opposition cheered,” a vendor told us. Sports interest and local morale have risen.`,
-            voice: 'Theo Reed · Culture & community',
-            cell: sport.id,
-            tone: 'good',
-          },
-        },
-        delta(sport, 'sportsInterest', 0.15),
-        {
-          kind: 'transfer',
-          from: 'external',
-          to: sport.id,
-          resource: 'cash',
-          amount: crowns(peopleCache.peopleByCell[sport.id].population * 0.4),
-        },
-      );
-    }
-
-    if (outcomes.drought) {
-      const { farm, affected } = outcomes.drought;
-      const regionName = model.regions[farm.region];
-      effects.push({
-        kind: 'event',
-        key: 'drought',
-        evidence: {
-          title: `Dry weather hits ${regionName}`,
-          detail: 'A seeded regional drought destroys 35% of stored food and leaves fields water-stressed. Local harvests recover gradually as the ground recovers.',
-          cells: affected.map(cell => cell.id),
-        },
-        article: {
-          category: 'dispatch',
-          headline: `Dry fields in ${regionName}`,
-          body: 'An unusually dry month has damaged local food reserves and weakened the next harvest. Farmers are looking to their neighbors for supplies.',
-          voice: 'The Commonwealth Ledger · Regional desk',
-          cell: farm.id,
-          tone: 'bad',
-        },
-      });
-
-      for (const cell of affected) {
-        effects.push(delta(
-          cell,
-          'food',
-          personMonths(-cell.food * 0.35),
-          {
-            title: `${cell.name}: the drought reduces food reserves`,
-            detail: 'Regional weather destroyed 35% of food in storage.',
-            cells: [cell.id],
-            reads: [read(cell, 'food', 'Stored food before drought')],
-          },
-        ));
+        const thresholdPercent = Math.round(trigger.threshold * 100);
+        const valuePercent = Math.round(value * 100);
+        const relation = monitor.direction === 'above' ? 'above' : 'below';
+        const message = `${monitor.label} in ${cell.name} is ${relation} ${thresholdPercent}% (${valuePercent}% measured).`;
         effects.push({
-          kind: 'delta',
-          cell: cell.id,
-          field: 'waterStress',
-          amount: (1 - cell.waterStress) * 0.4,
-          eventKey: 'drought',
+          kind: 'event',
+          key,
+          event: {
+            place: cell.name,
+            property: monitor.property,
+            value,
+            level: trigger.level,
+            message,
+          },
+          evidence: {
+            title: message,
+            detail: `${monitor.property} crossed its ${trigger.level.toLowerCase()} alert threshold of ${trigger.threshold}.`,
+            cells: [cell.id],
+            reads: [read(cell, monitor.field, monitor.label)],
+          },
         });
       }
-    }
-
-    return effects;
-  },
-};
-
-type WellbeingShock = {
-  cell: number;
-  group: DeepReadonly<PopulationGroup>;
-  change: number;
-  eventKeys: Set<string>;
-};
-
-/** The same event draws are translated into the experience of the people who live through them. */
-// [I] EVENT-CRIME-WELLBEING1
-// [I] EVENT-FESTIVAL-EFFECT1
-export const populationEventExperienceRule: Rule = {
-  id: 'population.event-experience',
-  direction: 'mapxel-to-people',
-  randomNamespace: 'stories.events',
-  phase: 'events',
-  description: 'Crime and cultural events change the wellbeing of the population groups that experience them.',
-  run({ model, random, lastEvents }) {
-    const outcomes = eventOutcomes(model, random, lastEvents);
-    const wellbeingShocks = new Map<number, WellbeingShock>();
-    const shockWellbeing = (cell: DeepReadonly<Mapxel>, change: number, eventKey: string) => {
-      for (const group of model.populationGroups[cell.id]) {
-        const current = wellbeingShocks.get(group.id);
-        if (current) {
-          current.change += change;
-          current.eventKeys.add(eventKey);
-        } else {
-          wellbeingShocks.set(group.id, {
-            cell: cell.id,
-            group,
-            change,
-            eventKeys: new Set([eventKey]),
-          });
-        }
-      }
-    };
-
-    if (outcomes.violentCrime) {
-      for (const cell of outcomes.candidates) {
-        shockWellbeing(
-          cell,
-          cell.id === outcomes.violentCrime.cell.id ? -0.06 : -0.008,
-          'violentCrime',
-        );
-      }
-    }
-    if (outcomes.festival) {
-      shockWellbeing(outcomes.festival.cell, 0.04, 'festival');
-    }
-
-    const effects: Effect[] = [];
-    for (const { cell, group, change, eventKeys } of wellbeingShocks.values()) {
-      if (Math.abs(change) <= 1e-12) continue;
-      effects.push({
-        kind: 'population-state',
-        cell,
-        group: group.id,
-        amount: group.count,
-        change: { wellbeing: change },
-        eventKey: eventKeys.size === 1 ? eventKeys.values().next().value : undefined,
-      });
     }
     return effects;
   },

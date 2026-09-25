@@ -8,7 +8,7 @@ import {
   consumptionRule, environmentRule, eventRule, financingRule, fiscalRule, marketRule,
   migrationCashRule, migrationRule, populationAggregationRule, populationCrimeRule,
   populationDemographicsRule, populationEmploymentRule, populationEnvironmentImpactRule,
-  populationEventExperienceRule, populationExperienceRule, populationStarvationRule,
+  populationExperienceRule, populationStarvationRule, waterStressRecoveryRule,
   productionRule, starvationReportRule, taxationRule, tradeRule,
 } from '../src/sim/rules';
 import { buildStepCache } from '../src/sim/step-cache';
@@ -399,28 +399,40 @@ test('high food costs or shortages raise outward migration pressure', () => {
   assert.ok(hungryFlow > baseline, `local hunger should increase outward pressure: ${baseline} → ${hungryFlow}`);
 });
 
-test('each stochastic event has world effects and a separate population experience arrow', () => {
+test('property threshold events are deterministic structured observations with no state effects', () => {
   const g = tiny(); g.model.tick = 10;
   const selected = land(g);
-  const candidates = g.model.cells.filter(c => c.biome !== 'water');
-  const random = (_cell: number, channel = '') => channel.endsWith('-place')
-    ? candidates.findIndex(c => c.id === selected.id) / candidates.length
-    : 0;
-  const world = effects(eventRule, g, random);
-  const experience = effects(populationEventExperienceRule, g, random);
-  const active = [...world, ...experience];
-  assert.deepEqual(world.filter(e => e.kind === 'event').map(e => e.kind === 'event' && e.key), ['violentCrime', 'festival', 'drought']);
-  near(delta(world, selected.id, 'sportsInterest'), .15);
-  near(delta(world, selected.id, 'food'), -selected.food * .35);
-  near(delta(world, selected.id, 'waterStress'), .4);
-  assert.ok(experience.some(e => e.kind === 'population-state' && e.cell === selected.id && e.change.wellbeing !== undefined),
-    'morale events change residents through the mapxel-to-people companion rule');
-  assert.ok(!active.some(e => e.kind === 'delta' && e.field === 'happiness'));
-  const recovering = structuredClone(g); recovering.model.cells[selected.id].waterStress = .4;
-  const recovery = effects(eventRule, recovering, (_cell, channel = '') => channel.endsWith('-place') ? random(_cell, channel) : .999);
-  near(delta(recovery, selected.id, 'waterStress'), -.14);
-  assert.ok(world.some(e => e.kind === 'transfer' && e.from === 'external' && e.to === selected.id && e.amount === selected.population * .4));
-  assert.equal(effects(eventRule, g, random, { violentCrime: 9, festival: 9, drought: 9 }).filter(e => e.kind === 'event').length, 0);
-  const noRoll = effects(eventRule, g, (_cell, channel = '') => channel.endsWith('-place') ? random(_cell, channel) : .999);
-  assert.equal(noRoll.filter(e => e.kind === 'event').length, 0);
+  selected.crime = .57;
+  selected.pollution = .4;
+  selected.foodSecurity = .8;
+  selected.waterStress = .7;
+  selected.happiness = .5;
+  selected.health = .2;
+  const noRandom = () => { throw new Error('threshold events must not draw randomness'); };
+  const world = effects(eventRule, g, noRandom);
+  const events = world.filter((effect): effect is Extract<Effect, { kind: 'event' }> => effect.kind === 'event');
+  const byProperty = new Map(events.map(effect => [effect.event.property, effect.event]));
+
+  assert.equal(events.length, 6);
+  assert.equal(world.length, events.length, 'event monitoring must not emit world-state effects');
+  assert.deepEqual(byProperty.get('society.crime'), {
+    place: selected.name,
+    property: 'society.crime',
+    value: .57,
+    level: 'CRITICAL',
+    message: `Crime in ${selected.name} is above 50% (57% measured).`,
+  });
+  assert.equal(byProperty.get('environment.pollution')?.level, 'WARNING');
+  assert.equal(byProperty.get('economy.foodSecurity')?.level, 'WARNING');
+  assert.equal(byProperty.get('environment.waterStress')?.level, 'CRITICAL');
+  assert.equal(byProperty.get('society.happiness')?.level, 'WARNING');
+  assert.equal(byProperty.get('health.access')?.level, 'CRITICAL');
+
+  const lastEvents = Object.fromEntries(events.map(effect => [effect.key, g.model.tick]));
+  assert.equal(effects(eventRule, g, noRandom, lastEvents).length, 0,
+    'a persistent threshold alert repeats only after its deterministic cooldown');
+
+  const recovering = structuredClone(g);
+  const recovery = effects(waterStressRecoveryRule, recovering);
+  near(delta(recovery, selected.id, 'waterStress'), -.245);
 });

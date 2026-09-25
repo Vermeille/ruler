@@ -2,14 +2,16 @@
 
 [I] EVENT-WATER-RECOVERY1: existing water stress recovers gradually each month when no new drought pressure replaces it.
 
-[I] EVENT-CRIME1: after a cooldown, a randomly selected place can suffer a violent crime event, with the probability rising strongly with that place's crime level.
+[I] EVENT-THRESHOLDS1: threshold events are deterministic structured observations containing place, property, value, level, and a factual message; recording an event never changes simulation state, and persistent conditions repeat no more than once per six months.
 
-[I] EVENT-CRIME-WELLBEING1: a violent crime causes a substantial wellbeing shock where it happens and a smaller wellbeing shock to residents elsewhere in the country.
+[I] EVENT-CRIME1: crime at or above 0.35 emits a warning, rising to critical at 0.50.
 
-[I] EVENT-FESTIVAL1: after a cooldown, a randomly selected place can host a local sports festival, with higher sports interest making the event more likely.
+[I] EVENT-POLLUTION1: pollution at or above 0.30 emits a warning, rising to critical at 0.50.
 
-[I] EVENT-FESTIVAL-EFFECT1: a sports festival raises local sports interest and wellbeing and brings outside cash into the host mapxel according to its population.
+[I] EVENT-FOOD1: food access at or below 0.85 emits a warning, falling to critical at 0.60.
 
-[I] EVENT-DROUGHT1: after a longer cooldown, a drought can randomly strike one region of the country.
+[I] EVENT-WATER1: water stress at or above 0.30 emits a warning, rising to critical at 0.60.
 
-[I] EVENT-DROUGHT-EFFECT1: drought destroys part of every affected mapxel's stored food and raises water stress across the affected region.
+[I] EVENT-WELLBEING1: local wellbeing at or below 0.55 emits a warning, falling to critical at 0.35.
+
+[I] EVENT-HEALTH1: health access at or below 0.50 emits a warning, falling to critical at 0.30.

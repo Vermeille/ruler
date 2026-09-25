@@ -669,7 +669,6 @@ function effectCellActivity(
       }
       case 'event':
         for (const cell of effect.evidence.cells) add(cell, 1);
-        if (effect.article.cell !== undefined) add(effect.article.cell, 1);
         break;
       case 'population-transfer':
         add(effect.from, effect.amount / Math.max(1, model.cells[effect.from].population));

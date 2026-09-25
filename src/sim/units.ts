@@ -8,6 +8,29 @@ declare const quantityBrand: unique symbol;
 export type Quantity<Unit extends string> = number & {
   readonly [quantityBrand]: Unit;
 };
+export type QuantityUnit<Value> = Value extends Quantity<infer Unit> ? Unit : never;
+
+/** Runtime labels for the compile-time quantity brands and normalized values. */
+export type UnitTag =
+  | 'index' | 'share' | 'people' | 'person-months-food' | 'material-units'
+  | 'crowns' | 'crowns/person' | 'crowns/person/month' | 'crowns/month'
+  | 'crowns/person-month-food' | 'crowns/material-unit' | 'years' | 'months';
+
+export const UNIT_DISPLAY_NAMES = {
+  index: 'index (0–1)',
+  share: 'share (0–1)',
+  people: 'people',
+  'person-months-food': 'person-months of food',
+  'material-units': 'material units',
+  crowns: 'crowns',
+  'crowns/person': 'crowns/person',
+  'crowns/person/month': 'crowns/person/month',
+  'crowns/month': 'crowns/month',
+  'crowns/person-month-food': 'crowns/person-month of food',
+  'crowns/material-unit': 'crowns/material unit',
+  years: 'years',
+  months: 'months',
+} as const satisfies Record<UnitTag, string>;
 
 export type People = Quantity<'people'>;
 export type PersonMonths = Quantity<'person-months-food'>;

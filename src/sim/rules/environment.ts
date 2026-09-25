@@ -147,3 +147,17 @@ export const populationEnvironmentImpactRule: Rule = {
     return effects;
   },
 };
+
+/** Existing water stress relaxes gradually when no other rule raises it. */
+// [I] EVENT-WATER-RECOVERY1
+export const waterStressRecoveryRule: Rule = {
+  id: 'environment.water-stress-recovery',
+  direction: 'mapxel-to-mapxel',
+  phase: 'society',
+  description: 'Water stress falls by 35% per month unless other pressures raise it.',
+  run({ model }) {
+    return model.cells.filter(isLand)
+      .filter(cell => cell.waterStress > 0)
+      .map(cell => delta(cell, 'waterStress', -cell.waterStress * 0.35));
+  },
+};

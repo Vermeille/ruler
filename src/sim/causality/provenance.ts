@@ -1,4 +1,13 @@
-import type { Cause, DeepReadonly, Effect, Evidence, Game, Model } from '../types';
+import {
+  EVENT_LEVEL_MAGNITUDE,
+  type Cause,
+  type DeepReadonly,
+  type Effect,
+  type Evidence,
+  type Game,
+  type Model,
+  type SimulationEvent,
+} from '../types';
 
 type ProvenanceWrites = Record<string, string>;
 type PopulationEffect = Extract<Effect, {
@@ -12,6 +21,7 @@ export function recordCause(
   evidence: Evidence,
   magnitude: number,
   provenance = game.provenance,
+  event?: SimulationEvent,
 ): string {
   const parents = new Set<string>();
 
@@ -50,6 +60,7 @@ export function recordCause(
     parents: [...parents],
     observations,
     magnitude,
+    ...(event ? { event } : {}),
   };
 
   game.causes.push(cause);
@@ -76,15 +87,12 @@ export function createPhaseCausality(
   };
 
   function recordEvent(rule: string, effect: Extract<Effect, { kind: 'event' }>): void {
-    const causeId = recordCause(game, snapshot, rule, effect.evidence, 1, provenance);
+    const causeId = recordCause(
+      game, snapshot, rule, effect.evidence, EVENT_LEVEL_MAGNITUDE[effect.event.level], provenance,
+      effect.event,
+    );
     eventIds.set(effect.key, causeId);
     game.lastEvents[effect.key] = game.model.tick;
-    game.articles.unshift({
-      ...effect.article,
-      id: `event-${causeId}`,
-      tick: game.model.tick,
-      causeIds: [causeId],
-    });
   }
 
   function recordEffect(rule: string, effect: Effect, actual: number): void {

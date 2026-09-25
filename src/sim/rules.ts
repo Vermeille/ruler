@@ -4,8 +4,8 @@ import {
   productionRule,
   tradeRule,
 } from './rules/economy';
-import { environmentRule, populationEnvironmentImpactRule } from './rules/environment';
-import { eventRule, populationEventExperienceRule } from './rules/events';
+import { environmentRule, populationEnvironmentImpactRule, waterStressRecoveryRule } from './rules/environment';
+import { eventRule } from './rules/events';
 import { populationAggregationRule } from './population/aggregation';
 import {
   populationExperienceRule,
@@ -28,8 +28,8 @@ export {
   consumptionRule,
   environmentRule,
   populationEnvironmentImpactRule,
+  waterStressRecoveryRule,
   eventRule,
-  populationEventExperienceRule,
   financingRule,
   fiscalRule,
   marketRule,
@@ -62,6 +62,7 @@ export const defaultRules: readonly Rule[] = [
   fiscalRule,
   environmentRule,
   populationEnvironmentImpactRule,
+  waterStressRecoveryRule,
   populationEmploymentRule,
   populationExperienceRule,
   populationInternalAttitudesRule,
@@ -76,6 +77,5 @@ export const defaultRules: readonly Rule[] = [
   entryOccupationRule,
   retrainingRule,
   eventRule,
-  populationEventExperienceRule,
   populationAggregationRule,
 ];

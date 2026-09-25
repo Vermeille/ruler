@@ -2,35 +2,35 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createGame } from '../src/sim/world';
 import { step } from '../src/sim/engine';
-import { defaultRules, eventRule, productionRule } from '../src/sim/rules';
-import { randomAt, summarize } from '../src/sim/math';
+import { defaultRules, eventRule } from '../src/sim/rules';
+import { summarize } from '../src/sim/math';
 import type { Game, Rule } from '../src/sim/types';
 
-// A historical mechanism target promoted into the regular regression suite.
-test('a regional drought reduces the next local harvest beyond lost food stocks', () => {
-  const seed = Array.from({ length: 1000 }, (_, i) => `drought-${i}`)
-    .find(s => randomAt(s, 1, eventRule.id, -1, 'weather-roll') < .1);
-  assert.ok(seed, 'find a deterministic drought seed');
-  const base = createGame(seed, 12, 12, 14);
-  const ordinary = step(base, []);
-  const drought = step(base, [eventRule]);
-  const event = drought.causes.find(c => c.rule === eventRule.id && c.title.startsWith('Dry weather'));
-  assert.ok(event?.cells.length, 'the drought must affect a known region');
-  const id = event.cells.find(cellId => drought.model.cells[cellId].agriculture > 0);
-  assert.ok(id !== undefined, 'the region must contain a farming mapxel');
+test('crossing a deterministic water-stress threshold records data without simulating a drought', () => {
+  const base = createGame('water-stress-alert', 12, 12, 3);
+  const cell = base.model.cells.find(candidate => candidate.biome !== 'water')!;
+  cell.waterStress = .65;
+  const initialFood = cell.food;
+  const alerted = step(base, [eventRule]);
+  const cause = alerted.causes.find(candidate => candidate.event?.property === 'environment.waterStress');
 
-  const dryCell = drought.model.cells[id];
-  const ordinaryCell = ordinary.model.cells[id];
-  assert.ok(dryCell.food < ordinaryCell.food, 'immediate local food stocks fall');
+  assert.deepEqual(cause?.event, {
+    place: cell.name,
+    property: 'environment.waterStress',
+    value: .65,
+    level: 'CRITICAL',
+    message: `Water stress in ${cell.name} is above 60% (65% measured).`,
+  });
+  assert.equal(alerted.model.cells[cell.id].waterStress, .65);
+  assert.equal(alerted.model.cells[cell.id].food, initialFood);
 
-  const dryHarvest = step(drought, [productionRule]).model.cells[id].foodMade;
-  const ordinaryHarvest = step(ordinary, [productionRule]).model.cells[id].foodMade;
-  assert.ok(dryHarvest < ordinaryHarvest,
-    'affected farms should make less food the next month under otherwise matched conditions');
+  const repeated = step(alerted, [eventRule]);
+  assert.equal(repeated.causes.filter(candidate => candidate.event?.property === 'environment.waterStress').length, 1,
+    'a persistent condition is not recorded again before the repeat interval');
 });
 
 test('sustained regional drought cuts harvests and reaches resident health and wellbeing', () => {
-  const regular = defaultRules.filter(rule => rule.id !== 'stories.events');
+  const regular = defaultRules;
   const weather: Rule = {
     id: 'scenario.sustained-drought',
     direction: 'mapxel-to-mapxel',

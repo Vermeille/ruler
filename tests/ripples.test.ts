@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { createGame } from '../src/sim/world';
 import { step } from '../src/sim/engine';
 import { enact } from '../src/sim/policy';
-import { randomAt, summarize } from '../src/sim/math';
-import { consumptionRule, defaultRules, eventRule, marketRule, tradeRule } from '../src/sim/rules';
+import { summarize } from '../src/sim/math';
+import { consumptionRule, defaultRules, marketRule, tradeRule } from '../src/sim/rules';
 import type { Action, Game, Mapxel } from '../src/sim/types';
 import { crowns, personMonths } from '../src/sim/units';
 
-// Paired trajectories use the same seed and exclude discrete world events so policy is the only input difference.
-const rules = defaultRules.filter(r => r.id !== 'stories.events');
+// Paired trajectories use the same seed; deterministic alerts do not alter simulation state.
+const rules = defaultRules;
 type Frame = ReturnType<typeof summarize> & { revenue: number; funding: number; agriculture: number; businessHealth: number };
 function trajectory(seed: string, actions: Action[] = [], months = 48): Frame[] {
   let g: Game = createGame(seed, 12, 12, months);
@@ -109,22 +109,4 @@ test('unfunded promises exhaust borrowing, then degrade services and safety', ()
   assert.ok(crisis[47].crime > baseline[47].crime + .05);
   assert.ok(crisis[47].approval < baseline[47].approval,
     'residents notice that promised services are not actually delivered');
-});
-
-test('a deterministic drought damages next-month food access and then raises prices', () => {
-  const seed = Array.from({ length: 1000 }, (_, i) => `drought-${i}`)
-    .find(s => randomAt(s, 1, eventRule.id, -1, 'weather-roll') < .1);
-  assert.ok(seed);
-  const base = createGame(seed, 12, 12, 3);
-  for (const c of base.model.cells) if (c.biome !== 'water') c.food = personMonths(c.population * 1.2);
-  const noEvent = step(base, []), drought = step(base, [eventRule]);
-  const affected = drought.causes.find(c => c.rule === eventRule.id && c.title.startsWith('Dry weather'));
-  assert.ok(affected && affected.cells.length);
-  const id = affected.cells[0];
-  assert.ok(drought.model.cells[id].food < noEvent.model.cells[id].food);
-  const phases = [consumptionRule, marketRule];
-  const ordinary = step(noEvent, phases), shocked = step(drought, phases);
-  assert.ok(shocked.model.cells[id].foodSecurity < ordinary.model.cells[id].foodSecurity);
-  assert.ok(shocked.model.cells[id].price > ordinary.model.cells[id].price);
-  assert.ok(shocked.model.cells[id].businessHealth < ordinary.model.cells[id].businessHealth);
 });

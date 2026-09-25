@@ -201,10 +201,9 @@ export function attachMap(canvas: HTMLCanvasElement, options: MapOptions): () =>
     });
   }
 
-  function eventTooltipText(event: (typeof activity.events)[number]): string {
-    const c = m.cells[event.cell];
-    const significance = event.magnitude >= .75 ? 'Major event' : event.magnitude >= .35 ? 'Notable event' : 'Local event';
-    return `${event.glyph} ${event.label} · ${significance} · ${c.name}`;
+  function eventTooltipText(marker: (typeof activity.events)[number]): string {
+    const event = marker.event;
+    return `${marker.glyph} ${event.level} · ${event.place} · ${event.property} = ${event.value.toFixed(2)} · ${event.message}`;
   }
 
   function tooltipText(c: Mapxel): string {

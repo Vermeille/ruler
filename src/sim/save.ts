@@ -338,6 +338,17 @@ function validateCauses(
       || !isSafeString(cause.title)
       || !isSafeString(cause.detail)
       || !isFiniteNumber(cause.magnitude)
+      || (cause.event !== undefined
+        && (!isRecord(cause.event)
+          || !isSafeString(cause.event.place)
+          || !isSafeString(cause.event.property)
+          || !isFiniteNumber(cause.event.value)
+          || !['INFO', 'WARNING', 'CRITICAL'].includes(String(cause.event.level))
+          || !isSafeString(cause.event.message)))
+      || (cause.eventKey !== undefined && !isSafeString(cause.eventKey))
+      || (cause.importance !== undefined
+        && !['local', 'notable', 'major'].includes(String(cause.importance)))
+      || ((cause.eventKey === undefined) !== (cause.importance === undefined))
       || !Array.isArray(cause.cells)
       || !cause.cells.every(isCell)
       || !Array.isArray(cause.parents)

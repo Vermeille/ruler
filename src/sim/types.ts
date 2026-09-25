@@ -9,6 +9,8 @@ import type {
   MaterialUnits,
   People,
   PersonMonths,
+  QuantityUnit,
+  UnitTag,
 } from './units';
 export { MUTABLE_FIELDS };
 
@@ -304,12 +306,72 @@ export interface Summary extends Record<Metric, number> {
   starvationDeaths: People;
 }
 
+type SummaryMetricUnit<Key extends keyof Summary> =
+  [QuantityUnit<Summary[Key]>] extends [never]
+    ? Key extends 'employment' | 'foodSecurity' ? 'share' : 'index'
+    : QuantityUnit<Summary[Key]>;
+
+/** Unit tags keyed by the summary contract; branded fields are compiler-checked. */
+export const SUMMARY_METRIC_UNIT_TAGS = {
+  approval: 'index',
+  happiness: 'index',
+  crime: 'index',
+  foodSecurity: 'share',
+  population: 'people',
+  wealth: 'crowns/person',
+  employment: 'share',
+  pollution: 'index',
+  output: 'crowns/month',
+  health: 'index',
+  education: 'index',
+  price: 'crowns/person-month-food',
+  treasury: 'crowns',
+  debt: 'crowns',
+  food: 'person-months-food',
+  starvationDeaths: 'people',
+} as const satisfies { readonly [Key in keyof Summary]: SummaryMetricUnit<Key> & UnitTag };
+
+/** How each monthly Summary sample combines across a multi-month report. */
+export const SUMMARY_METRIC_TEMPORAL_KIND = {
+  approval: 'snapshot',
+  happiness: 'snapshot',
+  crime: 'snapshot',
+  foodSecurity: 'snapshot',
+  population: 'snapshot',
+  wealth: 'snapshot',
+  employment: 'snapshot',
+  pollution: 'snapshot',
+  output: 'rate',
+  health: 'snapshot',
+  education: 'snapshot',
+  price: 'snapshot',
+  treasury: 'snapshot',
+  debt: 'snapshot',
+  food: 'snapshot',
+  starvationDeaths: 'period-total',
+} as const satisfies Record<keyof Summary, 'snapshot' | 'rate' | 'period-total'>;
+
 export interface Observation {
   cell?: number;
   group?: PopulationGroupId;
   field: MutableField | PopulationStateField | 'count' | 'employed';
   value: number;
   label: string;
+}
+
+export type EventLevel = 'INFO' | 'WARNING' | 'CRITICAL';
+export const EVENT_LEVEL_MAGNITUDE: Readonly<Record<EventLevel, number>> = {
+  INFO: 0.25,
+  WARNING: 0.55,
+  CRITICAL: 0.9,
+};
+
+export interface SimulationEvent {
+  place: string;
+  property: string;
+  value: number;
+  level: EventLevel;
+  message: string;
 }
 
 export interface Cause {
@@ -322,6 +384,7 @@ export interface Cause {
   parents: string[];
   observations: Observation[];
   magnitude: number;
+  event?: SimulationEvent;
 }
 
 export interface Article {
@@ -412,7 +475,7 @@ export type Effect =
   | {
       kind: 'event';
       key: string;
-      article: Omit<Article, 'id' | 'tick' | 'causeIds'>;
+      event: SimulationEvent;
       evidence: Evidence;
     }
   | {

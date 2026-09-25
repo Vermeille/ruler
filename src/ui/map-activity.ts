@@ -1,5 +1,5 @@
 import { clamp } from '../sim/math';
-import { SECTORS, type Cause, type Game, type Mapxel, type Sector } from '../sim/types';
+import { SECTORS, type Cause, type Game, type Mapxel, type Sector, type SimulationEvent } from '../sim/types';
 import { ALL_LAYERS, type Layer } from './map-layers';
 
 export type ActivityTone = 'good' | 'bad' | 'neutral';
@@ -18,10 +18,9 @@ export interface ActivityMarker {
 export interface EventMarker {
   cell: number;
   glyph: string;
-  label: string;
   phase: number;
   tone: ActivityTone;
-  magnitude: number;
+  event: SimulationEvent;
 }
 
 export interface FoodFlow {
@@ -142,6 +141,7 @@ function thinMarkers(cells: readonly Mapxel[], markers: ActivityMarker[], limit:
 }
 
 function toneFor(game: Game, cause: Cause): ActivityTone {
+  if (cause.event) return cause.event.level === 'CRITICAL' ? 'bad' : 'neutral';
   const article = game.articles.find(candidate => candidate.causeIds.includes(cause.id));
   if (article) return article.tone;
 
@@ -152,7 +152,7 @@ function toneFor(game: Game, cause: Cause): ActivityTone {
 }
 
 function glyphFor(cause: Cause): string {
-  const text = `${cause.rule} ${cause.title}`.toLowerCase();
+  const text = `${cause.rule} ${cause.title} ${cause.event?.property ?? ''}`.toLowerCase();
   if (/sport|cup|match|stadium/.test(text)) return '●';
   if (/food|farm|price|restaurant|shop/.test(text)) return '🍞';
   if (/crime|violent|police/.test(text)) return '!';
@@ -167,8 +167,12 @@ function glyphFor(cause: Cause): string {
 function eventMarkers(game: Game): EventMarker[] {
   const model = game.model;
   const current = game.causes
-    .filter(cause => cause.tick === model.tick && cause.cells.some(id => model.cells[id]?.biome !== 'water'))
-    .sort((a, b) => b.magnitude - a.magnitude);
+    .filter(cause => cause.tick === model.tick && cause.event
+      && cause.cells.some(id => model.cells[id]?.biome !== 'water'))
+    .sort((a, b) => {
+      const levelOrder = { INFO: 1, WARNING: 2, CRITICAL: 3 } as const;
+      return levelOrder[b.event!.level] - levelOrder[a.event!.level];
+    });
   const used = new Set<number>();
   const result: EventMarker[] = [];
 
@@ -179,10 +183,9 @@ function eventMarkers(game: Game): EventMarker[] {
     result.push({
       cell,
       glyph: glyphFor(cause),
-      label: cause.title,
       phase: phaseFor(cell, model.tick + result.length + 10),
       tone: toneFor(game, cause),
-      magnitude: cause.magnitude,
+      event: cause.event!,
     });
     if (result.length >= 10) break;
   }
@@ -239,7 +242,7 @@ export function deriveMapActivity(
   const labelsByCell = new Map<number, string[]>();
 
   for (const marker of markers) pushLabel(labelsByCell, marker.cell, marker.label);
-  for (const event of events) pushLabel(labelsByCell, event.cell, event.label);
+  for (const event of events) pushLabel(labelsByCell, event.cell, event.event.message);
   for (const flow of flows) {
     pushLabel(labelsByCell, flow.from, 'Food exports moving');
     pushLabel(labelsByCell, flow.to, 'Food imports arriving');
