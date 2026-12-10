@@ -7,3 +7,8 @@
 !deploy/executive-office/assets/*.js
 !deploy/executive-office/assets/*.png
 !deploy/executive-office/assets/*.webp
+!deploy/executive-office/i18n/
+!deploy/executive-office/i18n/*.mjs
+!deploy/executive-office/i18n/*.css
+!scripts/
+!scripts/localize-executive-office.mjs

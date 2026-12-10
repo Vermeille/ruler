@@ -1,4 +1,9 @@
+FROM node:22-bookworm-slim AS build
+WORKDIR /app
+COPY deploy/executive-office/ release/
+COPY scripts/localize-executive-office.mjs ./
+RUN node localize-executive-office.mjs /app/release /app/site
+
 FROM nginx:stable-alpine
-COPY deploy/executive-office/ /usr/share/nginx/html/
-COPY deploy/executive-office/narrative.html /usr/share/nginx/html/index.html
+COPY --from=build /app/site/ /usr/share/nginx/html/
 EXPOSE 80
