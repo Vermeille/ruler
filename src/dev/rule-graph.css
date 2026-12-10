@@ -24,7 +24,8 @@
 .rule-graph-scroll {
   width: 100%;
   min-width: 0;
-  overflow: hidden;
+  max-height: 78vh;
+  overflow: auto;
   border: 1px solid #202c3f;
   border-radius: 10px;
   background:
@@ -40,7 +41,6 @@
   min-width: 0;
   height: auto;
   min-height: 0 !important;
-  aspect-ratio: 1360 / 594;
 }
 
 .graph-column-label {

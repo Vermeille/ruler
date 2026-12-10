@@ -1,5 +1,5 @@
-import type { DeepReadonly, Effect, Model, PopulationGroup } from '../types';
-import { people } from '../units';
+import type { DeepReadonly, Effect, Model, PopulationGroup, PopulationStateField } from '../types';
+import { crownsPerPerson, people } from '../units';
 import { ARCHETYPE_COUNT } from './archetypes';
 import {
   applyPopulationStateDelta,
@@ -12,18 +12,39 @@ import {
 
 type PopulationEffect = Extract<Effect, { kind: 'population-transfer' | 'population-transition' | 'population-state' | 'population-delta' }>;
 type GroupEffect = Exclude<PopulationEffect, { kind: 'population-delta' }>
-  | (Extract<PopulationEffect, { kind: 'population-delta' }> & { group: number; cause: 'death' });
+  | (Extract<PopulationEffect, { kind: 'population-delta' }> & { group: number; cause: 'death' | 'emigration' });
 
-type GroupLocation = { cell: number; index: number; group: DeepReadonly<PopulationGroup> };
+type Changes = Partial<Record<PopulationStateField, number>>;
+type GroupLocation = {
+  cell: number;
+  index: number;
+  group: DeepReadonly<PopulationGroup>;
+  claimed?: number;
+  exposure?: Changes;
+};
 
-function groupIn(groups: Map<number, GroupLocation>, cell: number, id: number): DeepReadonly<PopulationGroup> {
+// An exposure affecting everyone at the start of the phase is compatible
+// with every other exposure and with the outcomes of individual choices.
+function coversCohort(effect: GroupEffect, count: number): effect is Extract<GroupEffect, { kind: 'population-state' }> {
+  return effect.kind === 'population-state' && effect.amount >= count && count > 0;
+}
+
+function sumChanges(total: Changes, change: Changes): Changes {
+  for (const key in change) {
+    const field = key as PopulationStateField;
+    total[field] = (total[field] ?? 0) + change[field]!;
+  }
+  return total;
+}
+
+function groupIn(groups: Map<number, GroupLocation>, cell: number, id: number): GroupLocation {
   const found = groups.get(id);
   if (!found || found.cell !== cell) throw new Error(`Invalid population group ${id} in mapxel ${cell}.`);
-  return found.group;
+  return found;
 }
 
 function isGroupEffect(effect: PopulationEffect): effect is GroupEffect {
-  return effect.kind !== 'population-delta' || (effect.cause === 'death' && effect.group !== undefined);
+  return effect.kind !== 'population-delta' || (effect.cause !== 'birth' && effect.group !== undefined);
 }
 
 function sourceCell(effect: GroupEffect): number {
@@ -35,11 +56,12 @@ function validatePopulationEffect(
   effect: PopulationEffect,
   groups: Map<number, GroupLocation>,
   strictShape: boolean,
-): void {
+): GroupLocation | undefined {
   if (!Number.isFinite(effect.amount) || effect.amount < 0) throw new Error('Invalid population effect amount.');
+  let location: GroupLocation | undefined;
   if (isGroupEffect(effect)) {
     if (effect.group === undefined) throw new Error('Population effect requires a group.');
-    groupIn(groups, sourceCell(effect), effect.group);
+    location = groupIn(groups, sourceCell(effect), effect.group);
   }
   if (effect.kind === 'population-transfer') {
     if (effect.from === effect.to || snapshot.cells[effect.to]?.biome === 'water' || !snapshot.cells[effect.to]) {
@@ -73,10 +95,11 @@ function validatePopulationEffect(
         throw new Error('Birth requires an archetype and initial state.');
       }
       validateGroupState(effect.state);
-    } else if (effect.cause !== 'death' || effect.group === undefined) {
-      throw new Error('Death requires a source group.');
+    } else if ((effect.cause !== 'death' && effect.cause !== 'emigration') || effect.group === undefined) {
+      throw new Error('Population outflow requires a source group and a known cause.');
     }
   }
+  return location;
 }
 
 function validateGroupState(group: Omit<PopulationGroup, 'id' | 'archetype' | 'count'>): void {
@@ -95,33 +118,41 @@ function validateGroupState(group: Omit<PopulationGroup, 'id' | 'archetype' | 'c
 }
 
 export interface PopulationPlan {
-  demands: Map<number, number>;
+  snapshot: DeepReadonly<Model>;
   groups: Map<number, GroupLocation>;
   independent: boolean;
+  sharedExposuresOnly: boolean;
 }
 
 export interface PopulationOutcome {
   actual: number;
   resultingGroup?: number;
+  resultingGroups?: number[];
 }
 
 export function planPopulation(snapshot: DeepReadonly<Model>, effects: readonly PopulationEffect[]): PopulationPlan {
-  const demands = new Map<number, number>();
   const groups = new Map<number, GroupLocation>();
   let independent = true;
-  if (effects.length === 0) return { demands, groups, independent };
+  let sharedExposuresOnly = effects.length > 0 && effects.every(effect => effect.kind === 'population-state');
+  if (effects.length === 0) return { groups, independent, sharedExposuresOnly, snapshot };
   snapshot.populationGroups.forEach((cellGroups, cell) => {
     cellGroups.forEach((group, index) => groups.set(group.id, { cell, index, group }));
   });
   const strictShape = Object.isFrozen(snapshot);
   for (const effect of effects) {
-    validatePopulationEffect(snapshot, effect, groups, strictShape);
-    if (!isGroupEffect(effect)) continue;
-    const prior = demands.get(effect.group);
-    if (prior !== undefined) independent = false;
-    demands.set(effect.group, (prior ?? 0) + effect.amount);
+    const location = validatePopulationEffect(snapshot, effect, groups, strictShape);
+    if (!location || !isGroupEffect(effect)) continue;
+    if (location.claimed !== undefined) independent = false;
+    const count = location.group.count;
+    const shared = coversCohort(effect, count);
+    location.claimed = (location.claimed ?? 0) + (shared ? 0 : effect.amount);
+    if (sharedExposuresOnly && shared && count > 1e-12) {
+      location.exposure = sumChanges(location.exposure ?? {}, effect.change);
+    } else {
+      sharedExposuresOnly = false;
+    }
   }
-  return { demands, groups, independent };
+  return { groups, independent, sharedExposuresOnly, snapshot };
 }
 
 function cloneGroup(source: DeepReadonly<PopulationGroup>): PopulationGroup {
@@ -131,22 +162,19 @@ function cloneGroup(source: DeepReadonly<PopulationGroup>): PopulationGroup {
   } as PopulationGroup;
 }
 
-function applyGroupChange(target: PopulationGroup, source: DeepReadonly<PopulationGroup>, effect: GroupEffect): void {
-  if (effect.kind === 'population-transition') {
-    Object.assign(target, effect.transition);
-    return;
-  }
-  if (effect.kind !== 'population-state') return;
-  for (const field in effect.change) {
-    const delta = effect.change[field as keyof typeof effect.change];
-    if (delta === undefined) continue;
-    applyPopulationStateDelta(target, source, field as keyof typeof POPULATION_STATE_FIELDS, delta);
+function applyGroupChange(target: PopulationGroup, source: DeepReadonly<PopulationGroup>, effect?: GroupEffect, common?: Changes): void {
+  if (effect?.kind === 'population-transition') Object.assign(target, effect.transition);
+  const individual = effect?.kind === 'population-state' ? effect.change : undefined;
+  const change = common && individual ? sumChanges({ ...common }, individual) : common ?? individual;
+  if (!change) return;
+  for (const field of Object.keys(change) as PopulationStateField[]) {
+    applyPopulationStateDelta(target, source, field, change[field]!);
   }
 }
 
-function changedGroup(source: DeepReadonly<PopulationGroup>, effect: GroupEffect): PopulationGroup {
+function changedGroup(source: DeepReadonly<PopulationGroup>, effect: GroupEffect, common?: Changes): PopulationGroup {
   const group = cloneGroup(source);
-  applyGroupChange(group, source, effect);
+  applyGroupChange(group, source, effect, common);
   return group;
 }
 
@@ -158,6 +186,20 @@ function removeGroup(model: Model, cell: number, id: number): void {
 
 function changePopulation(model: Model, cell: number, amount: number): void {
   model.cells[cell].population = people(model.cells[cell].population + amount);
+}
+
+function settleOutflow(model: Model, plan: PopulationPlan, effect: Extract<GroupEffect, { kind: 'population-delta' }>, actual: number): void {
+  changePopulation(model, effect.cell, -actual);
+  if (effect.cause === 'death' && effect.foodDeprivation) {
+    const site = model.cells[effect.cell];
+    site.starvationDeaths = people(site.starvationDeaths + actual);
+  }
+  if (effect.cause !== 'emigration') return;
+  const place = plan.snapshot.cells[effect.cell], group = plan.groups.get(effect.group)!.group;
+  const available = Math.min(group.wealth, place.cash / Math.max(1e-12, place.population));
+  model.diaspora = people(model.diaspora + actual);
+  model.departures.push({ cell: effect.cell, group: group.id, archetype: group.archetype,
+    count: people(actual), savingsPerPerson: crownsPerPerson(available) });
 }
 
 function addBirth(model: Model, effect: Extract<PopulationEffect, { kind: 'population-delta' }>, amount: number): number {
@@ -220,7 +262,7 @@ function settleIndependentPopulation(
 
     if (effect.kind === 'population-delta') {
       live.count = Math.max(0, source.count - actual);
-      changePopulation(model, cell, -actual);
+      settleOutflow(model, plan, effect, actual);
       if (live.count <= 1e-12) removeGroup(model, cell, live.id);
       outcomes.push(outcome);
       continue;
@@ -265,16 +307,26 @@ export function settlePopulation(
   plan: PopulationPlan,
 ): PopulationOutcome[] {
   if (effects.length === 0) return [];
-  if (plan.independent) {
-    return settleIndependentPopulation(model, effects, plan);
+  // With only shared exposures, every recipient keeps its identity and place.
+  if (plan.sharedExposuresOnly) {
+    for (const { cell, index, group, exposure } of plan.groups.values()) {
+      if (exposure) applyGroupChange(model.populationGroups[cell][index], group, undefined, exposure);
+    }
+    return effects.map(effect => {
+      const id = (effect as Extract<PopulationEffect, { kind: 'population-state' }>).group;
+      return { actual: plan.groups.get(id)!.group.count, resultingGroup: id };
+    });
   }
+  if (plan.independent) return settleIndependentPopulation(model, effects, plan);
 
   const liveGroups = new Map<number, PopulationGroup>();
   model.populationGroups.forEach(cellGroups => cellGroups.forEach(group => liveGroups.set(group.id, group)));
   const actuals = effects.map(effect => {
     if (!isGroupEffect(effect)) return effect.amount;
-    const source = groupIn(plan.groups, sourceCell(effect), effect.group);
-    const demand = plan.demands.get(effect.group) ?? 0;
+    const location = groupIn(plan.groups, sourceCell(effect), effect.group);
+    const source = location.group;
+    if (coversCohort(effect, source.count)) return source.count;
+    const demand = location.claimed ?? 0;
     return effect.amount * Math.min(1, source.count / Math.max(1e-12, demand));
   });
   const outcomes: PopulationOutcome[] = actuals.map(actual => ({ actual }));
@@ -289,10 +341,19 @@ export function settlePopulation(
   for (const indices of byGroup.values()) {
     const first = effects[indices[0]] as GroupEffect;
     const cell = sourceCell(first);
-    const source = groupIn(plan.groups, cell, first.group);
+    const source = groupIn(plan.groups, cell, first.group).group;
     const live = liveGroups.get(first.group)!;
-    const consumed = indices.reduce((sum, index) => sum + actuals[index], 0);
-    const only = indices.length === 1 ? effects[indices[0]] : undefined;
+    const claims: number[] = [], exposures: number[] = [];
+    let common: Changes | undefined;
+    for (const index of indices) {
+      const effect = effects[index] as GroupEffect;
+      if (coversCohort(effect, source.count)) {
+        common = sumChanges(common ?? {}, effect.change);
+        exposures.push(index);
+      } else claims.push(index);
+    }
+    const consumed = claims.reduce((sum, index) => sum + actuals[index], 0);
+    const only = claims.length === 1 ? effects[claims[0]] as GroupEffect : undefined;
     const whole = Math.abs(source.count - consumed) <= 1e-9;
 
     if (whole && only && only.kind !== 'population-delta') {
@@ -301,26 +362,36 @@ export function settlePopulation(
         model.populationGroups[only.to].push(live);
         changePopulation(model, cell, -consumed);
         changePopulation(model, only.to, consumed);
-      } else {
-        applyGroupChange(live, source, only);
       }
-      outcomes[indices[0]].resultingGroup = live.id;
+      applyGroupChange(live, source, only, common);
+      outcomes[claims[0]].resultingGroup = live.id;
+      for (const index of exposures) outcomes[index].resultingGroup = live.id;
       continue;
     }
 
     live.count = Math.max(0, source.count - consumed);
-    indices.forEach(index => {
+    const survivors: number[] = [];
+    if (live.count > 1e-12 && common) {
+      applyGroupChange(live, source, undefined, common);
+      survivors.push(live.id);
+    }
+    let survivingCount = live.count;
+    claims.forEach(index => {
       const effect = effects[index] as GroupEffect;
       const amount = actuals[index];
       if (amount <= 1e-12) return;
       if (effect.kind === 'population-delta') {
-        changePopulation(model, cell, -amount);
+        settleOutflow(model, plan, effect, amount);
         return;
       }
-      const child = changedGroup(source, effect);
+      const child = changedGroup(source, effect, common);
       child.id = model.nextPopulationGroupId++;
       outcomes[index].resultingGroup = child.id;
       child.count = amount;
+      if (common) {
+        survivors.push(child.id);
+        survivingCount += amount;
+      }
       const destination = effect.kind === 'population-transfer' ? effect.to : cell;
       model.populationGroups[destination].push(child);
       if (effect.kind === 'population-transfer') {
@@ -328,6 +399,11 @@ export function settlePopulation(
         changePopulation(model, destination, amount);
       }
     });
+    for (const index of exposures) {
+      outcomes[index].actual = survivingCount;
+      if (survivors.length === 1) outcomes[index].resultingGroup = survivors[0];
+      else outcomes[index].resultingGroups = survivors;
+    }
     if (live.count <= 1e-12) removeGroup(model, cell, live.id);
   }
 

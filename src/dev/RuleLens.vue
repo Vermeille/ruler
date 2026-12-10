@@ -1,14 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, toRaw, watch } from 'vue';
 import type { Game } from '../sim/types';
 import type { PhaseTrace } from '../sim/trace';
-import { analyzeRule, type JacobianCell } from './rule-analysis';
-import {
-  analyzeRuleInfluence,
-  analyzeRuleInputInfluence,
-  type RuleConsumer,
-  type RuleProducer,
-} from './rule-influence';
+import type { DownstreamStage, JacobianCell, RuleAnalysis } from './rule-analysis';
+import type { RuleConsumer, RuleInfluence, RuleInputInfluence, RuleProducer } from './rule-influence';
+import type { InspectorRequest, InspectorResult } from './inspector-worker';
+import { formatSimValue } from '../ui/sim-units';
 import RuleGraph from './RuleGraph.vue';
 import './rule-lens.css';
 
@@ -16,43 +13,93 @@ const props = defineProps<{
   game: Game;
   phase: PhaseTrace;
   ruleId: string;
+  selectedCell: number;
+  startLocal?: boolean;
+  startGroup?: number;
 }>();
 
 const emit = defineEmits<{
+  selectCell: [id: number];
   navigateRule: [target: {
     ruleId: string;
     phase: string;
     via: string;
+    monthsAhead?: number;
   }];
 }>();
 
 const CELL_SIZE = 28;
-const analysis = computed(() => analyzeRule(props.game, props.phase, props.ruleId));
+const analysis = shallowRef<RuleAnalysis>();
+const local = ref(Boolean(props.startLocal));
+const focalCell = computed(() => local.value ? props.selectedCell : undefined);
+const horizon = ref(1);
 const selectedOutputKey = ref('');
 const selectedSensitivityKey = ref('');
 const selectedInputKey = ref('');
+const influence = shallowRef<RuleInfluence>({ outputKey: '', writtenPaths: [], consumers: [] });
+const selectedInputInfluence = shallowRef<RuleInputInfluence>();
+const downstream = shallowRef<DownstreamStage[]>();
+const cohort = ref<number | ''>('');
+const groupId = computed(() => cohort.value === '' ? undefined : cohort.value);
+const localCohorts = computed(() => [...props.game.model.populationGroups[props.selectedCell]]
+  .sort((a, b) => b.count - a.count || a.id - b.id));
+const expandedStages = ref(new Set<string>());
+const samplingPair = ref(false);
+const progress = ref('');
+let worker: Worker | undefined;
+function send(message: InspectorRequest) { worker?.postMessage(message); }
+function runPair() {
+  samplingPair.value = true;
+  send({ kind: 'counterfactual', cell: props.selectedCell, group: groupId.value });
+}
+watch([() => props.game, () => props.selectedCell, () => props.startGroup], () => {
+  const starting = props.startGroup;
+  cohort.value = starting !== undefined && props.game.model.populationGroups[props.selectedCell].some(group => group.id === starting) ? starting : '';
+}, { immediate: true });
+watch([() => props.selectedCell, groupId], () => {
+  downstream.value = undefined;
+  expandedStages.value.clear();
+  samplingPair.value = false;
+});
+watch([() => props.game, () => props.ruleId, focalCell], () => {
+  worker?.terminate();
+  analysis.value = undefined;
+  influence.value = { outputKey: '', writtenPaths: [], consumers: [] };
+  selectedInputInfluence.value = undefined;
+  downstream.value = undefined;
+  expandedStages.value.clear();
+  samplingPair.value = false;
+  progress.value = 'Sampling local inputs…';
+  const current = new Worker(new URL('./inspector-worker.ts', import.meta.url), { type: 'module' });
+  worker = current;
+  current.onerror = event => { if (worker === current) progress.value = event.message; };
+  current.onmessage = ({ data }: MessageEvent<InspectorResult>) => {
+    if (worker !== current) return;
+    if (data.kind === 'error') { progress.value = data.message; samplingPair.value = false; return; }
+    if (data.kind === 'analysis') { analysis.value = data.data; progress.value = ''; }
+    if (data.kind === 'consumers' && data.data.outputKey === selectedOutputKey.value && data.horizon === horizon.value) {
+      influence.value = data.data;
+      progress.value = '';
+    }
+    if (data.kind === 'producers' && data.data.inputKey === selectedInputKey.value) {
+      selectedInputInfluence.value = data.data;
+      progress.value = '';
+      if (data.data.producers.length === 1) navigateProducer(data.data.producers[0]);
+    }
+    if (data.kind === 'counterfactual' && data.cell === props.selectedCell && data.group === groupId.value) {
+      downstream.value = data.data;
+      samplingPair.value = false;
+    }
+  };
+  send({ kind: 'open', game: toRaw(props.game), ruleId: props.ruleId, cell: focalCell.value });
+}, { immediate: true });
+onBeforeUnmount(() => { worker?.terminate(); worker = undefined; });
 
-const selectedOutput = computed(() => (
-  analysis.value?.outputs.find(output => output.key === selectedOutputKey.value)
-));
-
-const influence = computed(() => analyzeRuleInfluence(
-  props.game,
-  props.phase,
-  props.ruleId,
-  selectedOutputKey.value,
-));
-
-const selectedInputInfluence = computed(() => (
-  selectedInputKey.value
-    ? analyzeRuleInputInfluence(
-        props.game,
-        props.phase,
-        props.ruleId,
-        selectedInputKey.value,
-      )
-    : undefined
-));
+const selectedOutput = computed(() => analysis.value?.outputs.find(output => output.key === selectedOutputKey.value));
+watch([selectedOutputKey, horizon], ([key, months]) => {
+  influence.value = { outputKey: key, writtenPaths: [], consumers: [] };
+  if (key) { progress.value = 'Tracing rules that read this output…'; send({ kind: 'consumers', key, horizon: months }); }
+});
 
 const selectedInputLabel = computed(() => (
   analysis.value?.inputs.find(input => input.key === selectedInputKey.value)?.label
@@ -84,8 +131,9 @@ const footprintByCell = computed(() => new Map(
 
 const visibleFlows = computed(() => {
   const flows = analysis.value?.footprintFlows ?? [];
-  return selectedOutputKey.value
-    ? flows.filter(flow => flow.outputKey === selectedOutputKey.value)
+  const key = selectedOutputKey.value.replace(/^(trade\.[^.]+)\.price$/, '$1.amount');
+  return key
+    ? flows.filter(flow => flow.outputKey === key)
     : flows;
 });
 
@@ -117,9 +165,7 @@ function heatColor(id: number): string {
   const footprint = footprintByCell.value.get(id);
   if (!footprint) return 'hsl(219 19% 17%)';
 
-  const selected = !selectedOutputKey.value
-    || footprint.outputKeys.includes(selectedOutputKey.value);
-  const strength = selected ? footprint.score : footprint.score * 0.08;
+  const strength = selectedOutputKey.value ? footprint.outputScores[selectedOutputKey.value] ?? 0 : footprint.score;
   const lightness = 21 + strength * 43;
   const saturation = 25 + strength * 52;
   return `hsl(187 ${saturation}% ${lightness}%)`;
@@ -171,6 +217,7 @@ function navigateConsumer(consumer: RuleConsumer): void {
     ruleId: consumer.ruleId,
     phase: consumer.phase,
     via: `${consumer.month} consumer`,
+    monthsAhead: consumer.monthsAhead,
   });
 }
 
@@ -184,22 +231,19 @@ function navigateProducer(producer: RuleProducer): void {
 
 function inspectInput(inputKey: string): void {
   selectedInputKey.value = inputKey;
-  const upstream = analyzeRuleInputInfluence(
-    props.game,
-    props.phase,
-    props.ruleId,
-    inputKey,
-  );
-  if (upstream.producers.length === 1) navigateProducer(upstream.producers[0]);
+  selectedInputInfluence.value = undefined;
+  progress.value = 'Tracing rules that write this input…';
+  send({ kind: 'producers', key: inputKey });
 }
 </script>
 
 <template>
+  <p v-if="progress" class="dev-note" role="status">{{ progress }}</p>
   <section v-if="analysis" class="rule-lens" aria-label="Rule causal explanation">
     <header class="rule-lens-header">
       <div>
         <span class="dev-kicker">CAUSAL LENS / {{ analysis.ruleId }}</span>
-        <h3>Inspect the rule as a node in the engine.</h3>
+        <h3>{{ local ? phase.before.cells[selectedCell].name : 'Whole country' }} · rule interactions</h3>
         <p>{{ analysis.description }}</p>
       </div>
       <div class="analysis-sampling">
@@ -208,6 +252,13 @@ function inspectInput(inputKey: string): void {
         <small>from {{ analysis.totalReads }} meaningful reads</small>
       </div>
     </header>
+    <div class="rule-scope-controls">
+      <label><input v-model="local" type="checkbox" /> Measure outputs on the selected tile</label>
+      <label>Trace later reads through
+        <select v-model.number="horizon" aria-label="Dependency horizon"><option :value="0">This month</option><option :value="1">Next month</option><option :value="3">Three more months</option></select>
+      </label>
+    </div>
+    <p v-if="local && !analysis.outputs.length" class="lens-note">This rule proposed no output on this tile this month.</p>
 
     <RuleGraph
       :analysis="analysis"
@@ -266,8 +317,7 @@ function inspectInput(inputKey: string): void {
             <h4 v-else>What did this rule read before emitting nothing?</h4>
           </div>
           <p v-if="selectedOutput">
-            A small local nudge is applied to sampled reads, then the same rule runs again.
-            100 is the strongest sampled local derivative for this selected output.
+            Each sample changes one input. A score of 100 marks the largest measured change to this output. Open a sample to see its starting value and step.
           </p>
           <p v-else>
             The rule emitted no effects in this state. Its actual reads are still shown so thresholds and inactive branches remain visible.
@@ -328,9 +378,7 @@ function inspectInput(inputKey: string): void {
           <span class="dev-kicker">MAP WRITES</span>
           <h4>Where does the selected output modify map state?</h4>
         </div>
-        <p>
-          This is not a population, wealth, or forecast map. Bright cells simply mean this rule writes more strongly there in this execution. Arrows are literal transfers or trades between mapxels.
-        </p>
+        <p>Brighter tiles show larger allocations for the selected output across the country. For group changes, colour includes the number of people affected. Arrows show how much actually moved.</p>
       </div>
 
       <div class="footprint-key">
@@ -348,11 +396,15 @@ function inspectInput(inputKey: string): void {
             gridTemplateRows: `repeat(${phase.before.height}, 1fr)`,
           }"
         >
-          <div
+          <button
             v-for="cell in phase.before.cells"
             :key="cell.id"
             class="footprint-cell-block"
-            :class="{ water: cell.biome === 'water' }"
+            :class="{ 'inspected-cell': cell.id === selectedCell, water: cell.biome === 'water' }"
+            :disabled="cell.biome === 'water'"
+            :tabindex="cell.id === selectedCell ? 0 : -1"
+            :aria-label="`Inspect ${cell.name}, tile ${cell.id}`"
+            @click="emit('selectCell', cell.id)"
             :style="{
               gridColumn: cell.x + 1,
               gridRow: cell.y + 1,
@@ -396,7 +448,7 @@ function inspectInput(inputKey: string): void {
           <span>{{ cellName(flow.from) }}</span>
           <i>→</i>
           <span>{{ cellName(flow.to) }}</span>
-          <strong>{{ formatMagnitude(flow.amount) }}</strong>
+          <strong>{{ formatSimValue(flow.field, flow.amount) }}</strong>
         </div>
       </div>
 
@@ -411,14 +463,21 @@ function inspectInput(inputKey: string): void {
           <span class="dev-kicker">COUNTERFACTUAL PROPAGATION</span>
           <h4>What actually changes if this rule does not run once?</h4>
         </div>
-        <p>
-          The graph above shows direct reads of this rule's writes. This section includes indirect consequences too: the same world is simulated twice, with only this rule execution removed from one branch.
-        </p>
+        <p>Compare two copies of the same month. One skips this rule once. Both resume the full simulation the following month.</p>
       </div>
-
-      <div class="downstream-track">
+      <label class="cohort-picker">Measure in {{ phase.before.cells[selectedCell].name }}
+        <select v-model="cohort" aria-label="Counterfactual population">
+          <option value="">All residents and tile stocks</option>
+          <option v-for="group in localCohorts" :key="group.id" :value="group.id">Group #{{ group.id }} · {{ group.occupation ?? group.lifeStage }} · {{ formatSimValue('count', group.count) }}</option>
+        </select>
+      </label>
+      <p v-if="groupId !== undefined" class="lens-note">Figures follow this starting group while it keeps its identity on this tile. The count shows how many members remain.</p>
+      <button v-if="!downstream" class="dev-button" :disabled="samplingPair" @click="runPair">
+        {{ samplingPair ? 'Running both worlds…' : 'Compare with this rule disabled' }}
+      </button>
+      <div v-if="downstream" class="downstream-track">
         <article
-          v-for="stage in analysis.downstream"
+          v-for="stage in downstream"
           :key="stage.key"
           class="downstream-node"
           :class="{ quiet: stage.impacts.length === 0 }"
@@ -430,13 +489,22 @@ function inspectInput(inputKey: string): void {
           <div class="downstream-meter">
             <i :style="{ width: `${Math.min(100, stage.magnitude * 4000)}%` }" />
           </div>
-          <p><strong>{{ stage.changedCells }}</strong> mapxels diverge</p>
+          <p>{{ phase.before.cells[selectedCell].name }}</p>
           <div class="downstream-impacts">
-            <span v-for="impact in stage.impacts.slice(0, 3)" :key="impact.label">
-              {{ impact.label }} <strong>{{ formatRelative(impact.relative) }}</strong>
+            <span v-for="impact in (expandedStages.has(stage.key) ? stage.impacts : stage.impacts.slice(0, 3))" :key="impact.label">
+              {{ impact.label }}
+              <template v-if="impact.paired">
+                <strong>On {{ formatSimValue(impact.paired.field, impact.paired.enabled) }}</strong>
+                <strong>Off {{ formatSimValue(impact.paired.field, impact.paired.disabled) }}</strong>
+              </template>
+              <strong v-else>{{ formatRelative(impact.relative) }}</strong>
             </span>
-            <span v-if="!stage.impacts.length" class="no-impact">no model-state divergence</span>
+            <span v-if="!stage.impacts.length" class="no-impact">No measured difference here</span>
           </div>
+          <button v-if="stage.impacts.length > 3" class="dev-button" :aria-expanded="expandedStages.has(stage.key)"
+            @click="expandedStages.has(stage.key) ? expandedStages.delete(stage.key) : expandedStages.add(stage.key)">
+            {{ expandedStages.has(stage.key) ? 'Show fewer changes' : 'Show all ' + stage.impacts.length + ' changes' }}
+          </button>
         </article>
       </div>
     </section>

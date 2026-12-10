@@ -121,7 +121,8 @@ export function formatLocalBehaviorRun(
     const unit = metric === 'residentHealth' || metric === 'infrastructure'
       ? UNIT_DISPLAY_NAMES.index
       : UNIT_DISPLAY_NAMES[SUMMARY_METRIC_UNIT_TAGS[metric]];
-    return `${metric}: [${deltas.map(value => `${value.toPrecision(3)} ${unit}`).join(', ')}]`;
+    const label = metric === 'crime' ? 'safety-need penalty from crime pressure' : metric;
+    return `${label}: [${deltas.map(value => `${value.toPrecision(3)} ${unit}`).join(', ')}]`;
   }).join('\n');
 }
 

@@ -141,6 +141,7 @@ function writeQuarterlyBriefing(
 }
 
 export function writeMonthlyNews(game: Game): void {
+  if (game.model.society === 'agrarian') return;
   const now = game.history.at(-1)!.summary;
   const before = game.history.at(-2)!.summary;
   const recentCauses = game.causes.filter(cause => cause.tick === game.model.tick);
@@ -177,7 +178,7 @@ function reportMetric(
   summary: Summary,
   key: 'happiness' | 'crime' | 'employment',
 ): string {
-  const label = key === 'crime' ? 'crime pressure' : key;
+  const label = key === 'crime' ? 'safety-need penalty from crime pressure' : key;
   return `${(summary[key] * 100).toFixed(0)}% ${label}`;
 }
 

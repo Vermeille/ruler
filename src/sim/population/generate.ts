@@ -40,6 +40,8 @@ export function generatePopulation(seed: string, cells: readonly Mapxel[]): Gene
         wellbeing: cell.happiness,
         approval: cell.approval,
         wealth: cell.cash / cell.population,
+        usualReserves: cell.cash / cell.population,
+        financialStrain: 0,
         attitudes: {
           environmentalism: archetype.values.environmentalism,
           civicLiberty: archetype.values.civicLiberty,

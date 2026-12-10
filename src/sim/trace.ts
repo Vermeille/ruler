@@ -1,11 +1,11 @@
-import { assertModel, commitEffects, orderRules } from './engine';
+import { assertModel, beginMonth, commitEffects, scheduleRules } from './engine';
 import { deepFreeze, randomAt, summarize } from './math';
 import { writeMonthlyNews } from './narrative';
+import { recordMonth } from './history';
 import { assertRuleEffects } from './rule-direction';
-import { defaultRules } from './rules';
+import { rulesFor } from './rules';
 import { buildStepCache } from './step-cache';
 import {
-  PHASES,
   type DeepReadonly,
   type Effect,
   type Game,
@@ -22,6 +22,12 @@ export interface RuleTrace {
   direction: RuleDirection;
   description: string;
   effects: Effect[];
+  /** Amount allocated to each proposal. A bounded state delta is clamped with its peers at phase end. */
+  allocated: Float64Array;
+  /** Cohort splits and merges whose recipients differ from the requested identity. */
+  recipients: Map<number, number[]>;
+  /** Proposal index to its own settled domestic-move entry for the current month. */
+  domesticMoves: Map<number, number>;
 }
 
 export interface PhaseTrace {
@@ -40,21 +46,21 @@ export interface StepTrace {
   phases: PhaseTrace[];
 }
 
-type Proposal = {
-  rule: string;
-  effect: Effect;
-};
-
-function cloneModel(model: Model): Model {
+function cloneModel(model: Model, previous?: Model, changedGroups?: Set<number>): Model {
   return {
     ...model,
+    foreignMarket: { ...model.foreignMarket },
+    departures: model.departures.map(departure => ({ ...departure })),
+    domesticMoves: model.domesticMoves.map(move => ({ ...move })),
+    ...(model.grainRoutes ? { grainRoutes: { ...model.grainRoutes } } : {}),
     cells: model.cells.map(cell => ({ ...cell })),
-    populationGroups: model.populationGroups.map(groups => groups.map(group => ({
+    populationGroups: model.populationGroups.map((groups, id) => previous && !changedGroups?.has(id)
+      ? previous.populationGroups[id] : groups.map(group => ({
       ...group,
       attitudes: { ...group.attitudes },
     }))),
-    neighbors: model.neighbors.map(neighbors => [...neighbors]),
-    regions: [...model.regions],
+    neighbors: previous?.neighbors ?? model.neighbors.map(neighbors => [...neighbors]),
+    regions: previous?.regions ?? [...model.regions],
     policy: {
       ...model.policy,
       spending: { ...model.policy.spending },
@@ -74,6 +80,7 @@ function cloneModel(model: Model): Model {
 function cloneGameForTrace(game: Game): Game {
   return {
     ...game,
+    foodShipments: [],
     model: cloneModel(game.model),
     causes: [...game.causes],
     articles: [...game.articles],
@@ -101,15 +108,10 @@ function traceRule(
     direction: rule.direction,
     description: rule.description,
     effects,
+    allocated: new Float64Array(effects.length),
+    recipients: new Map(),
+    domesticMoves: new Map(),
   };
-}
-
-function proposalsFromRules(rules: RuleTrace[]): Proposal[] {
-  const proposals: Proposal[] = [];
-  for (const rule of rules) {
-    for (const effect of rule.effects) proposals.push({ rule: rule.id, effect });
-  }
-  return proposals;
 }
 
 /**
@@ -120,36 +122,55 @@ function proposalsFromRules(rules: RuleTrace[]): Proposal[] {
  * asserts that the final Game is byte-for-byte equivalent to step(), so the
  * developer workbench cannot quietly become a second simulation engine.
  */
-export function traceStep(
+export function* traceMonth(
   game: Game,
-  rules: readonly Rule[] = defaultRules,
-): StepTrace {
-  if (game.ended) {
-    return { result: game, phases: [] };
-  }
+  rules: readonly Rule[] = rulesFor(game.model),
+): Generator<PhaseTrace, Game> {
+  if (game.ended) return game;
 
-  const orderedRules = orderRules(rules);
+  const schedule = scheduleRules(rules);
   const next = cloneGameForTrace(game);
-  const phases: PhaseTrace[] = [];
-  next.model.tick += 1;
+  beginMonth(next.model);
   const cache = buildStepCache(next.model);
+  let before = cloneModel(next.model);
 
-  for (const phase of PHASES) {
-    const activeRules = orderedRules.filter(rule => rule.phase === phase);
-    if (activeRules.length === 0) continue;
-
-    const before = cloneModel(next.model);
-    const snapshot = deepFreeze(cloneModel(next.model));
+  for (const { phase, rules: activeRules } of schedule) {
+    const snapshot = deepFreeze(before);
     const causesBefore = next.causes.length;
     const articlesBefore = next.articles.length;
     const lastEvents = Object.freeze({ ...next.lastEvents });
     const ruleTraces = activeRules.map(rule => traceRule(snapshot, cache, lastEvents, rule));
 
-    commitEffects(next, snapshot, proposalsFromRules(ruleTraces));
+    const proposals = ruleTraces.flatMap(owner => owner.effects.map((effect, index) => ({ rule: owner.id, effect, index, owner })));
+    const merged = new Map<number, number>();
+    commitEffects(next, snapshot, proposals, {
+      phase,
+      allocation({ owner, effect, index }, actual, group, groups, domesticMove) {
+        owner.allocated[index] = actual;
+        if (domesticMove !== undefined) owner.domesticMoves.set(index, domesticMove);
+        if (groups) owner.recipients.set(index, groups);
+        else if (group !== undefined && (!('group' in effect) || group !== effect.group)) owner.recipients.set(index, [group]);
+      },
+      merge(removed, survivor) { merged.set(removed, survivor); },
+    });
+    if (merged.size) {
+      for (const { owner, effect, index } of proposals) {
+        if (effect.kind !== 'population-state' && effect.kind !== 'population-transition') continue;
+        const recipients = owner.recipients.get(index);
+        if (recipients) owner.recipients.set(index, [...new Set(recipients.map(id => merged.get(id) ?? id))]);
+        else if (merged.has(effect.group)) owner.recipients.set(index, [merged.get(effect.group)!]);
+      }
+    }
     assertModel(next.model);
 
-    const after = cloneModel(next.model);
-    phases.push({
+    const changedGroups = new Set<number>();
+    for (const { effect } of proposals) {
+      if (effect.kind === 'population-transfer') { changedGroups.add(effect.from); changedGroups.add(effect.to); }
+      if (effect.kind === 'population-state' || effect.kind === 'population-transition' || effect.kind === 'population-delta') changedGroups.add(effect.cell);
+    }
+    const after = cloneModel(next.model, before, changedGroups);
+    deepFreeze(after);
+    yield {
       phase,
       before,
       after,
@@ -158,15 +179,23 @@ export function traceStep(
       rules: ruleTraces,
       causesAdded: next.causes.length - causesBefore,
       articlesAdded: next.articles.length - articlesBefore,
-    });
+    };
+    before = after;
   }
 
-  next.history.push({
-    tick: next.model.tick,
-    summary: summarize(next.model),
-  });
+  next.history.push(recordMonth(next, cache));
   writeMonthlyNews(next);
   next.ended = next.model.tick >= next.model.mandate;
 
-  return { result: next, phases };
+  return next;
+}
+
+export function traceStep(game: Game, rules: readonly Rule[] = rulesFor(game.model)): StepTrace {
+  const phases: PhaseTrace[] = [], month = traceMonth(game, rules);
+  let frame = month.next();
+  while (!frame.done) {
+    phases.push(frame.value);
+    frame = month.next();
+  }
+  return { result: frame.value, phases };
 }

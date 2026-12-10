@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../i18n';
 import { onMounted, ref } from 'vue';
 
 const props = withDefaults(defineProps<{
@@ -33,7 +34,7 @@ function handleBackdrop(event: MouseEvent): void {
   >
     <div class="modal-heading">
       <div><span class="eyebrow">COMMONWEALTH</span><h2 id="dialog-title">{{ props.title }}</h2></div>
-      <button class="close-button" aria-label="Close dialog" @click="dialog?.close()">×</button>
+      <button class="close-button" :aria-label="t('Close dialog')" @click="dialog?.close()">×</button>
     </div>
     <div class="modal-body"><slot /></div>
   </dialog>

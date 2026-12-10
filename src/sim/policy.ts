@@ -1,4 +1,7 @@
 import { clamp, summarize } from './math';
+import { forecastBudgetForStep } from './budget';
+import { availableInFoundations } from './foundations';
+import { buildStepCache } from './step-cache';
 import {
   LAWS,
   SECTORS,
@@ -6,12 +9,11 @@ import {
   type Action,
   type DeepReadonly,
   type Game,
-  type Mapxel,
   type Model,
   type Scope,
-  type Sector,
 } from './types';
 import { crowns, foodPrice, type Crowns } from './units';
+export { subsidyFor } from './budget';
 
 const TAXES = ['incomeTax', 'businessTax'] as const;
 const PROJECTS = ['transport', 'hospital', 'school', 'stadium'] as const;
@@ -25,13 +27,6 @@ const INVESTMENT_FIELD = {
 
 type InvestmentProject = keyof typeof INVESTMENT_FIELD;
 type InvestmentField = typeof INVESTMENT_FIELD[InvestmentProject];
-
-type BudgetForecast = {
-  revenue: number;
-  spending: number;
-  interest: number;
-  balance: number;
-};
 
 export type PolicyPreview = {
   actions: Action[];
@@ -185,28 +180,6 @@ export function scopeCells(model: DeepReadonly<Model>, scope: DeepReadonly<Scope
     .map(cell => cell.id);
 }
 
-function scopeContainsCell(scope: DeepReadonly<Scope>, cell: DeepReadonly<Mapxel>): boolean {
-  if (scope.kind === 'national') return true;
-  if (scope.kind === 'region') return scope.id === cell.region;
-  return scope.ids.includes(cell.id);
-}
-
-export function subsidyFor(
-  model: DeepReadonly<Model>,
-  cell: DeepReadonly<Mapxel>,
-  sector: Sector,
-): number {
-  let amount = model.policy.subsidies[sector];
-
-  for (const local of model.localSubsidies) {
-    if (local.sector === sector && scopeContainsCell(local.scope, cell)) {
-      amount = local.amount;
-    }
-  }
-
-  return amount;
-}
-
 export function validateAction(input: unknown, model: DeepReadonly<Model>): Action {
   if (!isRecord(input)) {
     throw new Error('An action must be an object.');
@@ -344,38 +317,8 @@ export function describeAction(action: Action, model: DeepReadonly<Model>): stri
   }
 }
 
-function monthlyPolicySpending(model: DeepReadonly<Model>, cell: DeepReadonly<Mapxel>): number {
-  const publicServices = Object.values(model.policy.spending).reduce((sum, amount) => sum + amount, 0);
-  const subsidies = SECTORS.reduce(
-    (sum, sector) => sum + cell[sector] * subsidyFor(model, cell, sector),
-    0,
-  );
-
-  return cell.population * (publicServices + subsidies);
-}
-
-function monthlyTaxRevenue(model: DeepReadonly<Model>, cell: DeepReadonly<Mapxel>): number {
-  const effectiveRate = 0.7 * model.policy.incomeTax + 0.3 * model.policy.businessTax;
-  return cell.output * effectiveRate;
-}
-
-export function forecastBudget(model: DeepReadonly<Model>): BudgetForecast {
-  let revenue = 0;
-  let spending = 0;
-
-  for (const cell of model.cells) {
-    if (cell.population <= 0) continue;
-    revenue += monthlyTaxRevenue(model, cell);
-    spending += monthlyPolicySpending(model, cell);
-  }
-
-  const interest = model.debt * 0.003;
-  return {
-    revenue,
-    spending,
-    interest,
-    balance: revenue - spending - interest,
-  };
+export function forecastBudget(model: DeepReadonly<Model>) {
+  return forecastBudgetForStep(model, buildStepCache(model));
 }
 
 function scopesEqual(a: Scope, b: Scope): boolean {
@@ -454,8 +397,13 @@ export function previewActions(game: Game, input: unknown): PolicyPreview {
   }
 
   const trial = structuredClone(game.model);
-  const balanceBefore = forecastBudget(trial).balance;
+  const people = buildStepCache(trial);
+  const balanceBefore = forecastBudgetForStep(trial, people).balance;
   const actions = rawActions.map(raw => validateAction(raw, trial));
+  if (trial.society === 'agrarian') throw new Error('Public policies belong to the council society.');
+  if (trial.society === 'foundations' && actions.some(action => !availableInFoundations(action))) {
+    throw new Error('This society can change taxes, police, farm grants, market roads, grain price controls and freedom of movement.');
+  }
 
   let upfront = 0;
   for (const action of actions) {
@@ -467,9 +415,11 @@ export function previewActions(game: Game, input: unknown): PolicyPreview {
     throw new Error('Not enough treasury cash for this investment package.');
   }
 
-  const after = forecastBudget(trial);
+  const after = forecastBudgetForStep(trial, people);
   const warnings = after.balance < 0
-    ? ['This budget spends more than it raises. Reserves cover the gap first; borrowing has a limit.']
+    ? [trial.society === 'foundations'
+      ? 'This budget spends more than it raises. After the treasury reserve runs out, public payments will be reduced.'
+      : 'This budget spends more than it raises. Reserves cover the gap first; borrowing has a limit.']
     : [];
 
   return {

@@ -171,6 +171,8 @@ export const populationDemographicsRule: Rule = {
             education: 0,
             income: 0,
             wealth: Math.max(0, parent.wealth * 0.1),
+            usualReserves: Math.max(0, parent.wealth * 0.1),
+            financialStrain: 0,
             health: parent.health,
             wellbeing: parent.wellbeing,
             approval: parent.approval,

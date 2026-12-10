@@ -1,8 +1,17 @@
 # Rules and metrics
 
-This file is the compact reference for the current default simulation. The model is fictional; its outputs are not real-world forecasts. One tick is one month.
+One tick is one month. The opening agricultural society and the selectable political scenarios use different sets of rules.
 
-For architecture and extension guidance, see [SIMULATION.md](SIMULATION.md). This file focuses on what the default rules currently do.
+## The grain country
+
+- Weather changes soil water. A grower can tend 0.5 ha. Land area, worker attendance and water availability determine the harvest. Each 4 km² mapxel contains 400 ha. In the opening society, rocky hills at or above 1,000 m have at most 18 ha of terraces before applying local fertility. This is a fictional terrain assumption.
+- Each grower takes a share of the weighed harvest. Households keep their own grain and money. Adults share spare grain or food money with dependants of the same family archetype on their tile. A full ration is 18 kg per person per month.
+- Buyers shop at the lowest offered price. Each seller tries a change of ₡0.05 per sack of 18 kg and compares its own sales margin with the previous month. The inspector reports asks in ₡/kg. Harvested grain has zero purchase cost. Purchased grain retains its average acquisition cost until it is eaten or sold.
+- An unmet solvent order can reach neighboring porters. Each porter can carry 540 kg per month. A 2 km footpath initially carries up to 540 kg/month. Repeated paid shipments increase the following month's capacity. Traffic memory decays by one sixth per month. At equal delivered prices, a previously traveled link gets priority.
+- Some adults switch to the livelihood paying better locally. Farming includes the value of meals drawn from the farmer's reserves after their acquisition cost. Carrying includes freight and realized resale margin. Newborns own zero cash and grain. Fed adults below fifty can have children once a year, and children can enter work at eighteen.
+- A missed fraction of the ration adds the same fraction of that month's days to the group's food deficit. A fully fed month clears it. Above thirty accumulated missed days, each extra thirty days adds a full unit of mortality risk. Estates stay in the local accounts. The ration and risk schedule are gameplay assumptions.
+
+The remaining sections describe the shared engine and political scenarios.
 
 ## Authority and causal directions
 
@@ -30,55 +39,33 @@ Raw mapxel population changes are not allowed. Migration, births, and deaths ope
 
 ## Units and bounds
 
-- A mapxel is approximately 4 km².
-- Population is a continuous resident count. Births and deaths may be fractional expected mass; independent discrete cohort choices use person-scale stochastic quantization.
-- Money is fictional crowns (`₡`).
-- Each resident needs one food unit per month.
-- Materials are abstract maintenance/industrial stocks.
-- `output` is monthly economic activity, not cash.
-- Most indices are constrained to `[0, 1]`.
-- Posted food price is constrained to `[0.4, 5]`.
-- Food, materials, population, and ordinary accounts cannot become meaningfully negative.
-- `foodTraded` is a signed monthly net-flow accumulator.
+- A mapxel covers 4 km². Its sides measure 2 km.
+- Cohort mass is measured in residents. Individual decisions use seeded person-scale draws. Birth and death flows can represent fractional expected counts.
+- Cash stocks are measured in crowns (₡), output in crowns/month and personal earnings in crowns/person/month.
+- A monthly staple basket contains 18 kg of dry-grain equivalent per resident. The stored food and posted price use this basket as the accounting denomination. Physical farms produce kg and the atlas reports kg and crowns/kg.
+- Industrial stocks are metric tonnes of finished materials. The fictional exchange price is ₡0.65/t.
+- The weather model measures air temperature in °C, precipitation and evapotranspiration in mm/month, and soil water and snow water equivalent in mm. One millimetre over a mapxel is 4,000 m³.
+- Posted basket prices range from ₡0.4 to ₡5. Ratios of needs met, health, approval and perceived financial strain run from zero to one.
 
-Mutable mapxel field mechanics are defined in `src/sim/map-fields.ts`. Population field mechanics are defined in `src/sim/population/fields.ts`.
+## Monthly execution
 
-## Monthly phase order
+The canonical order is `PHASES` in `src/sim/types.ts`. Weather, precipitation, snowmelt, evaporation and surface runoff settle before harvest. Valuation reads the harvest. Trade and household meals precede prices and taxation. Income updates precede household budgets. Savings then enter appraisal, which precedes behaviour, domestic movement and the international border. Settled emigrants transfer their savings in the following phase. The final projection updates local social statistics.
 
-1. `production`
-2. `trade`
-3. `consumption`
-4. `market`
-5. `taxation`
-6. `financing`
-7. `fiscal`
-8. `society`
-9. `experience`
-10. `behavior`
-11. `aging`
-12. `lifeStage`
-13. `demographics`
-14. `deprivation`
-15. `migration`
-16. `adaptation`
-17. `events`
-18. `projection`
+Each rule reads the snapshot at the start of its phase. Compatible whole-cohort exposures add together before bounds are applied. A person moving or receiving a partial treatment still experiences an exposure shared by the entire source cohort. Claims for people who move, change jobs or die share the available headcount. The inspector retains concurrent recorded contributors to the same field.
 
-Every rule in a phase reads the same phase-start snapshot and emits effects. Effects settle together before the next phase snapshot. A same-phase `after` dependency orders evaluation/provenance only; it does not expose another same-phase rule's writes.
+## Weather and catchments
+
+Seven rules generate a seasonal regional air mass and precipitation, partition water at freezing, melt snow, evaporate available soil water and release surplus as runoff. A 125 mm root zone and a 40 mm readily available water threshold are scenario assumptions. A one-year spin-up gives the initial terrain antecedent stores. Each catchment routes its water to the coast. Interior reaches include their upstream flow, so only outlets are summed in the national water audit.
+
+Each `water-transfer` moves one depth on one 4 km² mapxel. Requests against a common starting store receive the same fraction of the depth they requested. Two requests for 8 mm from 10 mm of soil water receive 5 mm each. A 5 mm runoff contributes 20,000 m³ to the catchment. The monthly rain gauge supplies the precipitation phase once and retains the observed depth for later readers. Soil and snow carry over across months. Evapotranspiration and runoff accumulate during the month and start at zero each new month.
 
 ## Economy
 
-### Production — `economy.production` — people → mapxel
+### Farm harvest, industry and valuation
 
-Production reads the step-start population cache rather than legacy human mapxel projections.
+`economy.production` reads employed farmers and the worker-months those farmers can supply. In this fictional mixed staple agriculture, a healthy worker tends up to 0.5 ha. Land cover and fertility determine arable hectares. A field yields 2,100–3,500 kg/ha/year before losses. The model distributes potential harvest through twelve months and applies the local water, attendance and pollution constraints. The hectares cap prevents additional hiring from creating land.
 
-Effective labor is:
-
-`employmentRate × (0.65 + 0.35 × averageHumanHealth)`.
-
-Food production is proportional to cached resident population, cached agricultural worker share, fertility, labor, seasonal weather, pollution, and water stress. Manufacturing similarly uses cached manufacturing workers, minerals, labor, and Clean Air policy. Output combines cached occupational shares with sector productivity.
-
-Firms receive an explicit export receipt from the external account equal to `0.65 × output`. Output itself does not mint money.
+`industry.materials` produces tonnes using manufacturing worker-months and local mineral availability. `workplace.output` values the realized harvest at its local price and adds the value of nonfarm work. Transport and handling affect the local value taken to market. `trade.external-receipts` transfers 65% of monthly output from the external account. Yield, basket mass, productivity and the external revenue share are explicit scenario assumptions.
 
 ### Neighbor trade — `economy.neighbor-trade` — mapxel → mapxel
 
@@ -86,7 +73,7 @@ Adjacent land cells compare food/material stocks per resident. The better-stocke
 
 ### Households — `economy.households` — people → mapxel
 
-Residents consume up to one food unit per cached step-start resident. `foodSecurity` is the share of that need met. Remaining food partially spoils, materials decay through upkeep, and household/import spending transfers cash to the external account.
+Residents consume up to one 18 kg basket per step-start resident. `foodSecurity` is the share of that need met. Remaining food partially spoils, materials decay through upkeep, and household/import spending transfers cash to the external account.
 
 ### Businesses — `economy.businesses` — mapxel → mapxel
 
@@ -136,13 +123,11 @@ The two rules settle in the same phase, so their deltas sum to the previous comb
 
 Actual adult groups gain or lose employment based on local firm demand, occupation viability, taxes, food conditions, education and adaptability. Worker-health input comes from actual population summaries rather than the mapxel health-access field.
 
-### Experience — `population.experience` — mapxel → people
+### Experience, approval and attitudes
 
-Groups experience prices, food access, crime, pollution, public services, policy and local economic conditions through their own needs and circumstances. Income, wealth, health, education, wellbeing, approval, environmentalism and civic-liberty attitudes update on groups.
+Nine independently inspectable rules contribute to wellbeing. They cover food access, purchasing power, employment, health, safety, housing, education, environment and culture. Each closes 10% of the gap between its own satisfaction level and the cohort’s current wellbeing, weighted by that need’s share of the resident archetype’s priorities. A hungry household can experience safe streets and still lose wellbeing. Each contribution can be traced or switched off in a comparison.
 
-### Endogenous attitudes — `population.internal-attitudes` — people → people
-
-After experience settles, existing wellbeing slowly shifts solidarity and traditionalism relative to archetype baselines. This is a separate later rule so it acts on settled lived state rather than competing with experience from the same cohort snapshot.
+Gross earnings, access to care and learning each have their own monthly adjustment. `politics.lived-approval` reads settled wellbeing. `politics.assembly-rights` reads the right to assemble and the residents’ own civic values. Funded services reach households through the conditions they experience. A pensioner with zero taxable earnings and unchanged local conditions keeps the same approval when the statutory income tax changes. Concern for the environment, civic liberty, solidarity and traditionalism adjust through separate rules.
 
 ### Crime behavior — `population.crime` — people → mapxel
 
@@ -181,6 +166,12 @@ Every third month adult groups compare neighboring places through their needs an
 ### Migration cash — `population.migration-cash` — people → mapxel
 
 A separate companion rule transfers a proportional share of pooled local private cash along the same planned migration routes. It shares `randomNamespace: 'population.migration'` with the movement rule so both halves reproduce the same stochastic decision from the shared phase snapshot.
+
+### Savings, memory and overseas work
+
+`households.saving` uses take-home earnings, essential bills and household pooling to update estimated liquid savings per resident. `memory.usual-reserves` adjusts the accustomed cushion by one twelfth of the gap each month. `psychology.reserve-loss` adjusts perceived strain by one third of the relative shortfall. `wellbeing.financial-strain` applies that experience according to an archetype’s material priorities. These response times are gameplay assumptions that can be varied independently.
+
+Adults hearing a real foreign job offer compare twelve months of extra net pay to the cost of reaching it. The model counts road kilometres, fare, savings available and community attachment. Wellbeing affects how actively a resident searches. The border records actual people leaving the country and the savings transferred from the domestic account. The local household inspector displays current and accustomed savings together.
 
 ### Entry occupation — `population.entry-occupation` — mapxel → people
 

@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { t } from '../i18n';
 import { computed } from 'vue';
 import type { Game } from '../sim/types';
 import { formatMonth, label } from '../ui/format';
+
+import { articleBody, articleTitle } from '../ui/panel-text';
 
 const props = defineProps<{
   game: Game;
@@ -26,29 +29,29 @@ function updateFilter(event: Event): void {
 
 <template>
   <div class="ledger-heading">
-    <div><span class="eyebrow">INDEPENDENT VOICES. A SHARED STORY.</span><h2>The Commonwealth Ledger</h2><p>Reports from the places behind the numbers.</p></div>
-    <select id="feed-filter" aria-label="Filter news" :value="feedFilter" @change="updateFilter">
-      <option v-for="value in filters" :key="value" :value="value">{{ value === 'all' ? 'All stories' : label(value) }}</option>
+    <div><span class="eyebrow">{{ t("INDEPENDENT VOICES. A SHARED STORY.") }}</span><h2>{{ t("The Commonwealth Ledger") }}</h2><p>{{ t("Reports from the places behind the numbers.") }}</p></div>
+    <select id="feed-filter" :aria-label="t('Filter news')" :value="feedFilter" @change="updateFilter">
+      <option v-for="value in filters" :key="value" :value="value">{{ t(value === 'all' ? 'All stories' : label(value)) }}</option>
     </select>
   </div>
 
   <div class="news-grid">
     <article v-for="article in articles.slice(0, 60)" :key="article.id" class="news-card">
-      <div class="article-meta"><span class="category" :class="article.tone">{{ article.category }}</span><time>{{ formatMonth(article.tick) }}</time></div>
-      <h3>{{ article.headline }}</h3>
-      <p>{{ article.body }}</p>
-      <div class="byline">{{ article.voice }}</div>
+      <div class="article-meta"><span class="category" :class="article.tone">{{ t(article.category) }}</span><time>{{ formatMonth(article.tick) }}</time></div>
+      <h3>{{ articleTitle(article, game) }}</h3>
+      <p>{{ articleBody(article) }}</p>
+      <div class="byline">{{ t(article.voice) }}</div>
       <div class="news-actions">
-        <button v-if="article.causeIds.length" class="text-button" @click="emit('causes', article.causeIds)">Follow the causes ↗</button>
-        <span v-else class="muted">Your story is just beginning.</span>
-        <button v-if="article.cell !== undefined" class="text-button" @click="emit('locate', article.cell)">Locate on map ⌖</button>
+        <button v-if="article.causeIds.length" class="text-button" @click="emit('causes', article.causeIds)">{{ t("Follow the causes ↗") }}</button>
+        <span v-else class="muted">{{ t("Your story is just beginning.") }}</span>
+        <button v-if="article.cell !== undefined" class="text-button" @click="emit('locate', article.cell)">{{ t("Locate on map ⌖") }}</button>
       </div>
     </article>
-    <p v-if="!articles.length" class="empty">No reports in this section yet. Advance the country a few months.</p>
+    <p v-if="!articles.length" class="empty">{{ t("No reports in this section yet. Advance the country a few months.") }}</p>
   </div>
 
   <p class="small muted">
-    Dispatches use predefined text grounded in simulation events. Voices are fictional.
-    <template v-if="articles.length > 60"> Showing the 60 latest of {{ articles.length }} reports; the complete archive is retained in your save.</template>
+    {{ t("Dispatches use predefined text grounded in simulation events. Voices are fictional.") }}
+    <template v-if="articles.length > 60"> {{ t("Showing the 60 latest of {1} reports; the complete archive is retained in your save.", [(articles.length)]) }}</template>
   </p>
 </template>

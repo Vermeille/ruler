@@ -1,17 +1,19 @@
 import { onBeforeUnmount, ref, shallowRef } from 'vue';
-import { createGame } from '../sim/world';
+import { createMandate } from '../sim/world';
+import type { MandateKind } from '../sim/harvest-mandate';
 import { step } from '../sim/engine';
 import { deserialize, serialize } from '../sim/save';
 import type { Game } from '../sim/types';
+import { atlasNote, type AtlasMonth } from '../ui/atlas-month';
 import { ALL_LAYERS, type Layer } from '../ui/map-layers';
 import { loadAutosave, storeAutosave } from '../ui/storage';
 
 export interface GameNotifications {
-  error(message: string): void;
+  error(message: string, ...args: string[]): void;
 }
 
 export function useGame(notifications: GameNotifications) {
-  const game = shallowRef<Game>(createGame());
+  const game = shallowRef<Game>(createMandate());
   const selected = ref<Set<number>>(new Set());
   const layers = ref<Layer[]>([...ALL_LAYERS]);
   const zoom = ref(1);
@@ -21,8 +23,11 @@ export function useGame(notifications: GameNotifications) {
   const saveFailed = ref(false);
   const darkMode = ref(localStorage.getItem('commonwealth-theme') === 'dark');
   const ready = ref(false);
+  const atlasMonth = shallowRef<AtlasMonth>();
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let atlasTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopAtMonth: number | undefined;
 
   function applyTheme(enabled: boolean): void {
     darkMode.value = enabled;
@@ -44,6 +49,11 @@ export function useGame(notifications: GameNotifications) {
     selected.value = new Set();
   }
 
+  function showDistrict(ids: number[]): void {
+    setSelection(ids);
+    layers.value = ['foodSecurity', 'trade'];
+  }
+
   async function save(): Promise<void> {
     try {
       await storeAutosave(serialize(game.value));
@@ -60,6 +70,7 @@ export function useGame(notifications: GameNotifications) {
 
   function pause(): void {
     running.value = false;
+    stopAtMonth = undefined;
     clearTimeout(timer);
   }
 
@@ -67,12 +78,25 @@ export function useGame(notifications: GameNotifications) {
     if (game.value.ended) return;
 
     try {
-      game.value = step(game.value);
+      const previous = game.value;
+      const current = step(previous);
+      const tick = current.model.tick;
+      const note = atlasNote(previous, current);
+      const skipping = stopAtMonth !== undefined && tick < stopAtMonth;
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      clearTimeout(atlasTimer);
+      if (skipping || reducedMotion) atlasMonth.value = { tick, note };
+      else {
+        const durationMs = running.value && stopAtMonth === undefined ? Math.min(700, 900 / speed.value) : 700;
+        atlasMonth.value = { tick, note, transition: { previous, current, startedAt: performance.now(), durationMs } };
+        atlasTimer = setTimeout(() => { atlasMonth.value = { tick, note }; }, durationMs);
+      }
+      game.value = current;
       void save();
     } catch (error) {
       pause();
       notifications.error(
-        `The month was rolled back: ${(error as Error).message}`,
+        'The month was rolled back: {1}', (error as Error).message,
       );
     }
   }
@@ -83,13 +107,23 @@ export function useGame(notifications: GameNotifications) {
 
     timer = setTimeout(() => {
       advance();
-      schedule();
-    }, 1200 / speed.value);
+      if (game.value.ended || (stopAtMonth !== undefined && game.value.model.tick >= stopAtMonth)) pause();
+      else schedule();
+    }, stopAtMonth === undefined ? 1200 / speed.value : 50);
   }
 
   function toggleRunning(): void {
     if (game.value.ended) return;
-    running.value = !running.value;
+    if (running.value) { pause(); return; }
+    running.value = true;
+    schedule();
+  }
+
+  function advanceMonths(count: number): void {
+    if (game.value.ended || !Number.isSafeInteger(count) || count < 1) return;
+    pause();
+    stopAtMonth = Math.min(game.value.model.mandate, game.value.model.tick + count);
+    running.value = true;
     schedule();
   }
 
@@ -100,16 +134,19 @@ export function useGame(notifications: GameNotifications) {
 
   function replaceGame(next: Game): void {
     pause();
+    clearTimeout(atlasTimer);
+    atlasMonth.value = undefined;
     game.value = next;
     clearSelection();
     layers.value = [...ALL_LAYERS];
     zoom.value = 1;
     roads.value = false;
+    if (next.scenario) showDistrict(next.scenario.cells);
     void save();
   }
 
-  function newGame(seed: string): void {
-    replaceGame(createGame(seed));
+  function newGame(seed: string, kind: MandateKind = 'agrarian'): void {
+    replaceGame(createMandate(seed, kind));
   }
 
   async function restore(serialized: string): Promise<void> {
@@ -120,7 +157,10 @@ export function useGame(notifications: GameNotifications) {
     applyTheme(darkMode.value);
     try {
       const saved = await loadAutosave();
-      if (saved) game.value = deserialize(saved);
+      if (saved) {
+        game.value = deserialize(saved);
+        if (game.value.scenario) showDistrict(game.value.scenario.cells);
+      }
     } catch {
       notifications.error(
         'The autosave could not be loaded. A fresh country is ready; you can import a backup.',
@@ -130,7 +170,10 @@ export function useGame(notifications: GameNotifications) {
     }
   }
 
-  onBeforeUnmount(() => clearTimeout(timer));
+  onBeforeUnmount(() => {
+    clearTimeout(timer);
+    clearTimeout(atlasTimer);
+  });
 
   return {
     game,
@@ -143,12 +186,15 @@ export function useGame(notifications: GameNotifications) {
     saveFailed,
     darkMode,
     ready,
+    atlasMonth,
     applyTheme,
     setSelection,
+    showDistrict,
     clearSelection,
     save,
     pause,
     advance,
+    advanceMonths,
     schedule,
     toggleRunning,
     setSpeed,

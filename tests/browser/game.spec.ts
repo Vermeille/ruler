@@ -1,16 +1,18 @@
 import { test, expect } from '@playwright/test';
+import { openSandbox } from './country';
 test('play, inspect, govern, save, reload, and complete a mandate', async ({ page }) => {
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
-  await page.goto('/');
+  await openSandbox(page);
   await expect(page.getByRole('heading', { name: 'A country in your hands.' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Overview', exact: true })).toHaveAttribute('aria-pressed', 'true');
   const atlasMap = page.locator('#map');
   const atlasBox = (await atlasMap.boundingBox())!;
   await atlasMap.hover({ position: { x: atlasBox.width / 2, y: atlasBox.height / 2 } });
-  await expect(page.locator('#map-tooltip')).toContainText(/mountain|forest|farming|coastal|village|city|open country/);
+  await expect(page.locator('#map-tooltip')).toContainText(/mountain|forest|farmland|farming|coastal|village|city|open country/);
   await page.screenshot({ path: 'test-results/commonwealth-desktop.png', fullPage: true });
   await page.getByLabel('Select a region').selectOption('1');
   await expect(page.locator('.inspector h2')).toContainText('mapxels selected');
+  await page.getByRole('button', { name: 'Close panel', exact: true }).click();
   await page.getByRole('button', { name: 'Food access', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Overview', exact: true })).toHaveAttribute('aria-pressed', 'false');
   await expect(page.getByRole('button', { name: 'Food access', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -21,6 +23,7 @@ test('play, inspect, govern, save, reload, and complete a mandate', async ({ pag
   await expect(page.getByRole('button', { name: 'Overview', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('button', { name: 'Next month' }).click();
   await expect(page.locator('.date strong')).toHaveText('Feb 2032');
+  await page.getByRole('button', { name: 'Government desk', exact: true }).click();
   await page.getByRole('button', { name: 'Console', exact: true }).click();
   await page.getByLabel('Government command').fill('subsidize sports 1.5 in selected');
   await page.getByRole('button', { name: 'Preview command' }).click();
@@ -57,12 +60,13 @@ test('play, inspect, govern, save, reload, and complete a mandate', async ({ pag
   expect(errors).toEqual([]);
 });
 test('mobile layout, map click, invalid commands and imports, and a fresh country', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 }); await page.goto('/');
+  await page.setViewportSize({ width: 390, height: 844 }); await openSandbox(page);
   await page.screenshot({ path: 'test-results/commonwealth-mobile.png', fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   const map = page.locator('#map'); const box = (await map.boundingBox())!;
   await map.click({ position: { x: box.width / 2, y: box.height / 2 } });
   await expect(page.locator('.inspector-description')).toContainText('Mapxel');
+  await page.getByRole('button', { name: 'Government desk', exact: true }).click();
   await page.getByRole('button', { name: 'Console', exact: true }).click();
   await page.getByLabel('Government command').fill('tax income 99');
   await page.getByRole('button', { name: 'Preview command' }).click();
@@ -77,15 +81,19 @@ test('mobile layout, map click, invalid commands and imports, and a fresh countr
   await page.getByRole('button', { name: 'New country' }).click();
   await page.getByLabel('Country seed').fill('test-new-country');
   await page.getByRole('button', { name: 'Begin a new mandate' }).click();
-  await expect(page.locator('footer')).toContainText('test-new-country');
+  await page.getByRole('button', { name: 'Country record', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Country record', exact: true })).toContainText('test-new-country');
 });
 test('the wage floor can be enacted and survives the browser autosave', async ({ page }) => {
-  await page.goto('/');
+  await openSandbox(page);
+  const showGovernment = page.getByRole('button', { name: 'Government desk', exact: true });
+  await showGovernment.click();
   await page.locator('#wage-form input[name="amount"]').fill('8');
   await page.locator('#wage-form button').click();
   await expect(page.getByRole('dialog')).toContainText('₡8.00 per worker');
   await page.getByRole('button', { name: 'Enact measure →', exact: true }).click();
   await page.getByRole('button', { name: 'Next month' }).click();
   await page.reload();
+  await showGovernment.click();
   await expect(page.locator('#wage-form input[name="amount"]')).toHaveValue('8');
 });

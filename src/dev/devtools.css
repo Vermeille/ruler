@@ -1,4 +1,4 @@
-:root {
+.dev-shell {
   color-scheme: dark;
 }
 
@@ -689,3 +689,6 @@ body:has(.dev-shell) * {
     display: none;
   }
 }
+.allocation-detail { display: flex; flex-wrap: wrap; gap: .75rem; }
+.allocation-detail dt { font-size: .73rem; color: #aab9bd; }
+.allocation-detail dd { margin: .2rem 0 0; font-variant-numeric: tabular-nums; }

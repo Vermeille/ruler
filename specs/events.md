@@ -4,7 +4,7 @@
 
 [I] EVENT-THRESHOLDS1: threshold events are deterministic structured observations containing place, property, value, level, and a factual message; recording an event never changes simulation state, and persistent conditions repeat no more than once per six months.
 
-[I] EVENT-CRIME1: crime at or above 0.35 emits a warning, rising to critical at 0.50.
+[I] EVENT-CRIME1: the safety-need penalty from crime pressure at or above a 0.35 share emits a warning, rising to critical at a 0.50 share.
 
 [I] EVENT-POLLUTION1: pollution at or above 0.30 emits a warning, rising to critical at 0.50.
 

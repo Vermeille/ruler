@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import type { JacobianCell, RuleAnalysis } from './rule-analysis';
 import type { RuleConsumer, RuleInfluence } from './rule-influence';
+import { formatRuleOutput } from '../ui/sim-units';
 import './rule-graph.css';
 
 const props = defineProps<{
@@ -46,10 +47,16 @@ interface GraphInput {
 
 const centerMode = ref<CenterMode>('rule');
 const centeredOutputKey = ref('');
+const consumerFilter = ref('');
+const showAllConsumers = ref(false);
+const showAllInputs = ref(false);
 
 watch(() => props.analysis.ruleId, () => {
   centerMode.value = 'rule';
   centeredOutputKey.value = '';
+  consumerFilter.value = '';
+  showAllConsumers.value = false;
+  showAllInputs.value = false;
 });
 
 const activeOutputKey = computed(() => (
@@ -72,18 +79,14 @@ const graphInputs = computed<GraphInput[]>(() => {
     )),
   }));
 
-  const responsive = rows.filter(row => row.sensitivity)
-    .sort((left, right) => (
-      (right.sensitivity?.strength ?? 0) - (left.sensitivity?.strength ?? 0)
-    ));
-
-  if (responsive.length) return responsive.slice(0, MAX_GRAPH_INPUTS);
-  return rows.sort((left, right) => right.reads - left.reads).slice(0, MAX_GRAPH_INPUTS);
+  rows.sort((left, right) => (right.sensitivity?.strength ?? 0) - (left.sensitivity?.strength ?? 0)
+    || right.reads - left.reads);
+  return showAllInputs.value ? rows : rows.slice(0, MAX_GRAPH_INPUTS);
 });
 
 const graphOutputs = computed(() => props.analysis.outputs);
 
-const graphConsumers = computed<RuleConsumer[]>(() => (
+const connected = computed<RuleConsumer[]>(() => (
   props.influence.consumers
     .filter(consumer => !consumer.self)
     .sort((left, right) => (
@@ -91,8 +94,11 @@ const graphConsumers = computed<RuleConsumer[]>(() => (
         || right.strength - left.strength
         || left.ruleId.localeCompare(right.ruleId)
     ))
-    .slice(0, MAX_GRAPH_CONSUMERS)
 ));
+const matchingConsumers = computed(() => connected.value.filter(consumer =>
+  `${consumer.ruleId} ${consumer.phase} ${consumer.month}`.includes(consumerFilter.value.trim().toLowerCase())));
+const graphConsumers = computed(() => showAllConsumers.value || consumerFilter.value.trim()
+  ? matchingConsumers.value : matchingConsumers.value.slice(0, MAX_GRAPH_CONSUMERS));
 
 const feedback = computed(() => (
   props.influence.consumers
@@ -212,6 +218,11 @@ function consumerWidth(consumer: RuleConsumer): number {
   return 1.5 + Math.sqrt(consumer.strength) * 8;
 }
 
+function consumerTiming(consumer: RuleConsumer): string {
+  const month = consumer.monthsAhead > 0 ? `t+${consumer.monthsAhead}` : 'same month';
+  return `${month} · ${consumer.phase} · ${Math.round(consumer.strength * 100)}%`;
+}
+
 function shortLabel(value: string, length = 30): string {
   if (value.length <= length) return value;
   return `${value.slice(0, length - 1)}…`;
@@ -220,11 +231,8 @@ function shortLabel(value: string, length = 30): string {
 function outputValue(key: string): string {
   const output = props.analysis.outputs.find(candidate => candidate.key === key);
   if (!output) return '';
-  if (Math.abs(output.magnitude) >= 1000) {
-    return output.magnitude.toLocaleString(undefined, { maximumFractionDigits: 0 });
-  }
-  if (Math.abs(output.magnitude) >= 1) return output.magnitude.toFixed(2);
-  return output.magnitude.toPrecision(3);
+  const low = formatRuleOutput(key, output.minimum), high = formatRuleOutput(key, output.maximum);
+  return low === high ? low : `${low} … ${high}`;
 }
 
 function variableLabel(): string {
@@ -265,18 +273,25 @@ function centerRule(): void {
         <h4>What changes {{ variableLabel() }}, and what reads it?</h4>
       </div>
       <p v-if="centerMode === 'rule'">
-        Input edges show the local gradient for the selected output. Click an output to center that variable, or click an input or consumer to inspect the related rule in this current month.
+        Input edges show how much the selected output responded to a sampled change. Select a variable or a connected rule to follow it.
       </p>
       <p v-else>
         Incoming edges show which reads of {{ analysis.ruleId }} locally raise or lower this variable in the current state. Outgoing edges are rules that read the exact state written here. Click the center to return to the producing rule.
       </p>
     </div>
 
+    <div v-if="connected.length || analysis.inputs.length > MAX_GRAPH_INPUTS" class="rule-tabs graph-search">
+      <label v-if="analysis.inputs.length > MAX_GRAPH_INPUTS"><input type="checkbox" v-model="showAllInputs" /> Show all read inputs</label>
+      <label v-if="connected.length">Connected rules <input v-model="consumerFilter" type="search" aria-label="Filter connected rules" placeholder="Rule, phase or month" /></label>
+      <button v-if="connected.length > MAX_GRAPH_CONSUMERS && !consumerFilter.trim()" @click="showAllConsumers = !showAllConsumers">
+        {{ showAllConsumers ? 'Show strongest connections' : `Show all ${connected.length} connections` }}
+      </button>
+    </div>
     <div class="rule-graph-scroll">
       <svg
         class="rule-graph"
         :viewBox="`0 0 ${GRAPH_WIDTH} ${graphHeight}`"
-        :style="{ minHeight: `${Math.min(760, graphHeight * 0.66)}px` }"
+        :style="{ aspectRatio: GRAPH_WIDTH + ' / ' + graphHeight }"
         role="img"
         :aria-label="centerMode === 'variable' ? `Causal graph for ${variableLabel()}` : `Causal graph for ${analysis.ruleId}`"
       >
@@ -395,7 +410,7 @@ function centerRule(): void {
           <rect :width="INPUT_WIDTH" :height="NODE_HEIGHT" rx="8" />
           <text x="12" y="18" class="graph-node-title">{{ shortLabel(row.label, 29) }}</text>
           <text x="12" y="34" class="graph-node-meta">
-            {{ row.sensitivity ? `${Math.round(row.sensitivity.strength * 100)} gradient` : `${row.reads} reads · no local response` }}
+            {{ row.sensitivity ? `${Math.round(row.sensitivity.strength * 100)} response` : `${row.reads} reads · no sampled response` }}
           </text>
         </g>
 
@@ -424,10 +439,10 @@ function centerRule(): void {
           @keydown.enter.prevent="centerOutput(output.key)"
           @keydown.space.prevent="centerOutput(output.key)"
         >
-          <title>{{ output.label }} · {{ output.effects }} channels · magnitude {{ output.magnitude }} · click to center variable</title>
+          <title>{{ output.label }} · {{ output.effects }} proposed changes · per proposal {{ outputValue(output.key) }}</title>
           <rect :width="OUTPUT_WIDTH" :height="NODE_HEIGHT" rx="8" />
           <text x="12" y="18" class="graph-node-title">{{ shortLabel(output.label, 27) }}</text>
-          <text x="12" y="34" class="graph-node-meta">{{ output.effects }} channels · {{ outputValue(output.key) }}</text>
+          <text x="12" y="34" class="graph-node-meta">{{ shortLabel(output.effects + ' · ' + outputValue(output.key), 31) }}</text>
         </g>
 
         <g
@@ -445,7 +460,7 @@ function centerRule(): void {
           <text :x="VARIABLE_WIDTH / 2" y="26" text-anchor="middle" class="graph-rule-kicker">INSPECTING VARIABLE</text>
           <text :x="VARIABLE_WIDTH / 2" y="54" text-anchor="middle" class="graph-variable-title">{{ shortLabel(variableLabel(), 32) }}</text>
           <text :x="VARIABLE_WIDTH / 2" y="78" text-anchor="middle" class="graph-variable-value">
-            this month · {{ selectedOutput.effects }} writes · magnitude {{ outputValue(selectedOutput.key) }}
+            {{ selectedOutput.effects }} proposals · {{ outputValue(selectedOutput.key) }}
           </text>
           <text :x="VARIABLE_WIDTH / 2" y="99" text-anchor="middle" class="graph-rule-meta">
             via {{ shortLabel(analysis.ruleId, 30) }} · click for rule
@@ -457,6 +472,7 @@ function centerRule(): void {
           :key="`consumer:${consumer.key}`"
           class="rule-graph-node rule-graph-node-consumer"
           :class="{ next: consumer.monthsAhead > 0 }"
+          :aria-label="consumer.ruleId"
           :transform="`translate(${CONSUMER_X} ${laneY(index, graphConsumers.length)})`"
           role="button"
           tabindex="0"
@@ -466,9 +482,9 @@ function centerRule(): void {
         >
           <title>{{ consumer.ruleId }} reads {{ consumer.paths.map(path => path.label).join(', ') }}</title>
           <rect :width="CONSUMER_WIDTH" :height="NODE_HEIGHT" rx="8" />
-          <text x="12" y="18" class="graph-node-title">{{ shortLabel(consumer.ruleId, 27) }}</text>
-          <text x="12" y="34" class="graph-node-meta">
-            {{ consumer.monthsAhead > 0 ? `t+${consumer.monthsAhead}` : 'same month' }} · {{ consumer.phase }} · {{ Math.round(consumer.strength * 100) }}%
+          <text x="12" y="18" class="graph-node-title" :textLength="consumer.ruleId.length > 22 ? CONSUMER_WIDTH - 24 : undefined" lengthAdjust="spacingAndGlyphs">{{ shortLabel(consumer.ruleId, 27) }}</text>
+          <text x="12" y="34" class="graph-node-meta" :textLength="consumerTiming(consumer).length > 24 ? CONSUMER_WIDTH - 24 : undefined" lengthAdjust="spacingAndGlyphs">
+            {{ consumerTiming(consumer) }}
           </text>
         </g>
       </svg>
@@ -481,8 +497,8 @@ function centerRule(): void {
       <span><i class="same-month" /> same-month direct consumer</span>
       <span><i class="next-month" /> next-tick relationship; click inspects current value</span>
       <span><i class="feedback" /> recurrent self-dependency</span>
-      <small v-if="centerMode === 'rule'">Input width = normalized local derivative · output width = emitted channel breadth · consumer width = share of exact written paths reread</small>
-      <small v-else>Incoming width = normalized local derivative of this variable · outgoing width = share of this variable's exact written paths reread by the consumer</small>
+      <small v-if="centerMode === 'rule'">Input width shows the relative response to the sampled change. Consumer width shows the share of written fields read again.</small>
+      <small v-else>Incoming width shows the relative response of this variable. Outgoing width shows the share of its written fields each rule reads.</small>
     </div>
   </section>
 </template>

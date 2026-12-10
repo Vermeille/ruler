@@ -26,10 +26,9 @@ test('causal analysis discovers actual reads and outputs for stochastic, spatial
   const productionResult = analysisFor('economy.production');
   const production = productionResult.analysis;
   assert.equal(productionResult.tracedRule.direction, 'people-to-mapxel');
-  assert.ok(production.inputs.some(input => input.key === 'random.weather'));
-  assert.ok(production.inputs.some(input => input.key === 'people.employmentRate'));
-  assert.ok(production.inputs.some(input => input.key === 'people.averageHealth'));
-  assert.ok(production.inputs.some(input => input.key === 'people.occupationShares.agriculture'));
+  assert.ok(production.inputs.some(input => input.key === 'cell.soilWaterMm'));
+  assert.ok(production.inputs.some(input => input.key === 'people.occupationCounts.agriculture'));
+  assert.ok(production.inputs.some(input => input.key === 'people.laborCapacity.agriculture'));
   assert.ok(!production.inputs.some(input => input.key === 'cell.employment'));
   assert.ok(!production.inputs.some(input => input.key === 'population.employed'),
     'aggregate production should expose the actual step-cache summary it consumes, not cache construction internals');
@@ -69,6 +68,7 @@ test('rule influence traces exact downstream reads and recurrent self-dependenci
     phase,
     'population.migration',
     'population.transfer',
+    undefined, 3,
   );
 
   assert.ok(influence.writtenPaths.length > 0);
@@ -100,11 +100,11 @@ test('input influence traces migration back through population experience', () =
 
   assert.ok(influence.readPaths.length > 0);
   assert.ok(influence.readPaths.every(path => path.path.includes('.wellbeing')));
-  assert.ok(influence.producers.some(producer => (
-    producer.ruleId === 'population.experience'
-      && producer.phase === 'experience'
-      && producer.strength > 0
-  )), 'migration wellbeing should trace back to population experience');
+  for (const need of ['wellbeing.food-access', 'wellbeing.purchasing-power', 'wellbeing.safety']) {
+    assert.ok(influence.producers.some(producer => (
+      producer.ruleId === need && producer.phase === 'experience' && producer.strength > 0
+    )), `migration wellbeing should trace back to ${need}`);
+  }
   assert.ok(influence.producers.every(producer => (
     producer.paths.length > 0 && producer.strength > 0 && producer.strength <= 1
   )));

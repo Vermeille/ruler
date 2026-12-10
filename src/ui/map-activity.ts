@@ -1,5 +1,9 @@
+import { locale, t } from '../i18n';
 import { clamp } from '../sim/math';
+import { EVENT_THRESHOLDS } from '../sim/rules/events';
 import { SECTORS, type Cause, type Game, type Mapxel, type Sector, type SimulationEvent } from '../sim/types';
+import { foodMassKg, personMonths, type PersonMonths } from '../sim/units';
+import { formatDecimal, formatPercent } from './format';
 import { ALL_LAYERS, type Layer } from './map-layers';
 
 export type ActivityTone = 'good' | 'bad' | 'neutral';
@@ -26,8 +30,7 @@ export interface EventMarker {
 export interface FoodFlow {
   from: number;
   to: number;
-  strength: number;
-  phase: number;
+  amount: PersonMonths;
 }
 
 export interface MapActivity {
@@ -66,8 +69,8 @@ function markerFor(
   if (visibleLayers.has('foodSecurity') && cell.foodSecurity < 0.82) {
     candidates.push({
       cell: cell.id,
-      glyph: '🍞',
-      label: 'Food pressure',
+      glyph: '!',
+      label: t('Food pressure'),
       layer: 'foodSecurity',
       score: 1.1 + (0.82 - cell.foodSecurity) * 4,
       phase: phaseFor(cell.id, tick),
@@ -80,7 +83,7 @@ function markerFor(
     candidates.push({
       cell: cell.id,
       glyph: '!',
-      label: 'Crime pressure',
+      label: t('Crime pressure'),
       layer: 'crime',
       score: 0.95 + (cell.crime - 0.32) * 3,
       phase: phaseFor(cell.id, tick + 1),
@@ -93,7 +96,7 @@ function markerFor(
     candidates.push({
       cell: cell.id,
       glyph: '≋',
-      label: 'Pollution plume',
+      label: t('Pollution plume'),
       layer: 'pollution',
       score: 0.8 + (cell.pollution - 0.42) * 2.6,
       phase: phaseFor(cell.id, tick + 2),
@@ -110,7 +113,7 @@ function markerFor(
       candidates.push({
         cell: cell.id,
         glyph: INDUSTRY[sector].glyph,
-        label: INDUSTRY[sector].label,
+        label: t(INDUSTRY[sector].label),
         layer: 'industry',
         score: industryScore,
         phase: phaseFor(cell.id, tick + 3),
@@ -154,7 +157,7 @@ function toneFor(game: Game, cause: Cause): ActivityTone {
 function glyphFor(cause: Cause): string {
   const text = `${cause.rule} ${cause.title} ${cause.event?.property ?? ''}`.toLowerCase();
   if (/sport|cup|match|stadium/.test(text)) return '●';
-  if (/food|farm|price|restaurant|shop/.test(text)) return '🍞';
+  if (/food|farm|price|restaurant|shop/.test(text)) return '!';
   if (/crime|violent|police/.test(text)) return '!';
   if (/pollut|clean air|environment/.test(text)) return '≋';
   if (/trade|flow|transport/.test(text)) return '→';
@@ -193,32 +196,34 @@ function eventMarkers(game: Game): EventMarker[] {
   return result;
 }
 
-function foodFlows(game: Game): FoodFlow[] {
-  const model = game.model;
-  const result: FoodFlow[] = [];
-
-  for (const receiver of model.cells) {
-    if (receiver.biome === 'water' || receiver.foodTraded <= 1) continue;
-    const exporters = model.neighbors[receiver.id]
-      .map(id => model.cells[id])
-      .filter(cell => cell.biome !== 'water' && cell.foodTraded < -1)
-      .sort((a, b) => a.foodTraded - b.foodTraded);
-    const exporter = exporters[0];
-    if (!exporter) continue;
-
-    const amount = Math.min(receiver.foodTraded, -exporter.foodTraded);
-    const population = Math.max(1, Math.min(receiver.population, exporter.population));
-    result.push({
-      from: exporter.id,
-      to: receiver.id,
-      strength: clamp(amount / (population * 0.5), 0.18, 1),
-      phase: phaseFor(exporter.id, receiver.id + model.tick),
-    });
+export function foodFlows(game: Game): FoodFlow[] {
+  const directions = new Map<string, FoodFlow>();
+  for (const { from, to, amount } of game.foodShipments) {
+    if (from === to || amount <= 0) continue;
+    const key = `${from}:${to}`;
+    const previous = directions.get(key);
+    directions.set(key, { from, to, amount: personMonths((previous?.amount ?? 0) + amount) });
   }
+  return [...directions.values()].sort((a, b) => b.amount - a.amount);
+}
 
-  return result
-    .sort((a, b) => b.strength - a.strength)
-    .slice(0, 14);
+export function formatGrainMass(amount: PersonMonths): string {
+  const kg = foodMassKg(amount);
+  const formatted = kg > 0 && kg < 0.1 ? `<${formatDecimal(0.1)}` : formatDecimal(kg, { maximumFractionDigits: 1 });
+  return `${formatted} kg`;
+}
+
+export function formatMapEvent(event: SimulationEvent): string {
+  if (locale.value === 'en') return event.message;
+  const monitor = EVENT_THRESHOLDS.monitors.find(candidate => candidate.property === event.property);
+  if (!monitor) return t(event.message);
+  // Recover the recorded threshold from older saves without applying today's thresholds to past events.
+  const match = / is (above|below) (\d+)% \((\d+)% measured\)\.$/.exec(event.message);
+  if (!match) return t(event.message);
+  const message = match[1] === 'above'
+    ? '{1} in {2} is above {3} ({4} measured).'
+    : '{1} in {2} is below {3} ({4} measured).';
+  return t(message, t(monitor.label), event.place, formatPercent(Number(match[2]) / 100), formatPercent(Number(match[3]) / 100));
 }
 
 function pushLabel(labels: Map<number, string[]>, cell: number, label: string): void {
@@ -232,21 +237,26 @@ export function deriveMapActivity(
   visibleLayers: ReadonlySet<Layer> = new Set(ALL_LAYERS),
 ): MapActivity {
   const model = game.model;
+  const markerLayers = model.society === 'agrarian' ? new Set<Layer>(visibleLayers.has('foodSecurity') ? ['foodSecurity'] : []) : visibleLayers;
   const rawMarkers = model.cells
     .filter(cell => cell.biome !== 'water')
-    .map(cell => markerFor(cell, model.tick, visibleLayers))
+    .map(cell => markerFor(cell, model.tick, markerLayers))
     .filter((marker): marker is ActivityMarker => marker !== undefined);
   const markers = thinMarkers(model.cells, rawMarkers, 18);
   const events = visibleLayers.has('events') ? eventMarkers(game) : [];
   const flows = visibleLayers.has('trade') ? foodFlows(game) : [];
   const labelsByCell = new Map<number, string[]>();
 
-  for (const marker of markers) pushLabel(labelsByCell, marker.cell, marker.label);
-  for (const event of events) pushLabel(labelsByCell, event.cell, event.event.message);
+  const incoming = new Map<number, number>();
+  const outgoing = new Map<number, number>();
   for (const flow of flows) {
-    pushLabel(labelsByCell, flow.from, 'Food exports moving');
-    pushLabel(labelsByCell, flow.to, 'Food imports arriving');
+    outgoing.set(flow.from, (outgoing.get(flow.from) ?? 0) + flow.amount);
+    incoming.set(flow.to, (incoming.get(flow.to) ?? 0) + flow.amount);
   }
+  for (const [cell, amount] of incoming) pushLabel(labelsByCell, cell, t('{1} grain received', formatGrainMass(personMonths(amount))));
+  for (const [cell, amount] of outgoing) pushLabel(labelsByCell, cell, t('{1} grain shipped', formatGrainMass(personMonths(amount))));
+  for (const marker of markers) pushLabel(labelsByCell, marker.cell, marker.label);
+  for (const event of events) pushLabel(labelsByCell, event.cell, formatMapEvent(event.event));
 
   return { markers, events, foodFlows: flows, labelsByCell };
 }

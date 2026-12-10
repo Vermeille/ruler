@@ -1,13 +1,19 @@
-import { deepFreeze, randomAt } from '../sim/math';
-import { defaultRules } from '../sim/rules';
+import { randomAt } from '../sim/math';
+import { settledPhases, type SettledPhase } from '../sim/engine';
+import { POPULATION_STATE_FIELD_NAMES, readPopulationStateField } from '../sim/population/fields';
+import { domesticMovementAt } from '../sim/population/selectors';
+import { rulesFor } from '../sim/rules';
 import { buildStepCache } from '../sim/step-cache';
-import { traceStep, type PhaseTrace } from '../sim/trace';
+import { foodMassKg } from '../sim/units';
+import { waterFieldNames } from '../ui/sim-units';
+import type { PhaseTrace, StepTrace } from '../sim/trace';
 import {
   MUTABLE_FIELDS,
   type DeepReadonly,
   type Effect,
   type Game,
   type Model,
+  type Observation,
   type Rule,
 } from '../sim/types';
 
@@ -26,6 +32,8 @@ export interface OutputGroup {
   label: string;
   effects: number;
   magnitude: number;
+  minimum: number;
+  maximum: number;
 }
 
 export interface JacobianCell {
@@ -44,6 +52,7 @@ export interface FootprintCell {
   id: number;
   score: number;
   outputKeys: string[];
+  outputScores: Record<string, number>;
 }
 
 export interface FootprintFlow {
@@ -52,6 +61,7 @@ export interface FootprintFlow {
   to: number;
   outputKey: string;
   label: string;
+  field: Observation['field'];
   amount: number;
   score: number;
 }
@@ -60,6 +70,7 @@ export interface StateImpact {
   label: string;
   relative: number;
   absolute: number;
+  paired?: { field: Observation['field']; enabled: number; disabled: number };
 }
 
 export interface DownstreamStage {
@@ -84,6 +95,7 @@ export interface RuleAnalysis {
   downstream: DownstreamStage[];
   analyzedReads: number;
   totalReads: number;
+  responsivePaths: Record<string, string[]>;
 }
 
 type Scalar = string | number | boolean;
@@ -99,6 +111,7 @@ interface ConcreteInput {
   category: InputCategory;
   value: Scalar;
   cell?: number;
+  otherCell?: number;
   perturbable: boolean;
   example: string;
 }
@@ -114,6 +127,7 @@ interface VectorChannel {
   groupKey: string;
   groupLabel: string;
   value: number;
+  perRecipient?: number;
 }
 
 interface OutputDifference {
@@ -162,8 +176,6 @@ const NORMALIZED_FIELDS = new Set<string>([
 ]);
 const MAX_INPUTS_PER_GROUP = 5;
 const MAX_ANALYZED_INPUTS = 72;
-const MAX_INPUT_GROUPS = 32;
-const MAX_OUTPUT_GROUPS = 10;
 
 function words(value: string): string {
   return value
@@ -207,6 +219,17 @@ function classifyModelRead(
     };
   }
 
+  const movement = /^domesticMoves\.(\d+)\.(\w+)$/.exec(path);
+  if (movement) {
+    const receipt = model.domesticMoves[Number(movement[1])];
+    const field = movement[2];
+    const structural = field === 'from' || field === 'to' || field === 'group';
+    return {
+      groupKey: `domesticMove.${field}`, groupLabel: `Settled move · ${words(field)}`,
+      category: structural ? 'structure' : 'people', perturbable: !structural && typeof value === 'number',
+      cell: receipt.from, otherCell: receipt.to, example: `Group #${receipt.group} · mapxel ${receipt.from} → ${receipt.to}`,
+    };
+  }
   if (path.startsWith('policy.')) {
     const key = path.slice('policy.'.length);
     return {
@@ -253,6 +276,8 @@ function classifyModelRead(
   const structural = path === 'seed'
     || path === 'archetypeModelVersion'
     || path === 'nextPopulationGroupId'
+    || path === 'foreignMarket.port'
+    || /^departures\.\d+\.(?:cell|group|archetype)$/.test(path)
     || path === 'width'
     || path === 'height'
     || path === 'tick'
@@ -385,13 +410,16 @@ function runTrackedRule(
     const value = randomAt(model.seed, model.tick, randomNamespace, cell, channel);
     const key = `random:${path}`;
     if (!reads.has(key)) {
+      // Group the same kind of draw across residents and destinations. The raw path still
+      // addresses the individual draw during a numerical probe.
+      const family = (channel || 'default').replace(/:\d+(?=:|$)/g, ':#');
       reads.set(key, {
         key,
         source: 'random',
         path,
         value,
-        groupKey: `random.${channel || 'default'}`,
-        groupLabel: `Random · ${words(channel || 'default')}`,
+        groupKey: `random.${family}`,
+        groupLabel: `Random · ${words(family)}`,
         category: 'random',
         cell,
         perturbable: true,
@@ -427,9 +455,18 @@ function outputChannels(effects: readonly Effect[]): VectorChannel[] {
         break;
       case 'transfer':
         channels.push({
-          key: `transfer:${effect.from}:${effect.to}:${effect.resource}`,
-          groupKey: `transfer.${effect.resource}`,
-          groupLabel: `${words(effect.resource)} Flow`,
+          key: `${outputKeyForEffect(effect)}:${effect.from}:${effect.to}`,
+          groupKey: outputKeyForEffect(effect),
+          groupLabel: effect.resource === 'cash' && effect.tax ? `${words(effect.tax)} tax collected`
+            : effect.resource === 'cash' && effect.service ? 'Patrol pay' : `${words(effect.resource)} Flow`,
+          value: effect.amount,
+        });
+        break;
+      case 'water-transfer':
+        channels.push({
+          key: `water:${effect.cell}:${effect.from}:${effect.to}`,
+          groupKey: outputKeyForEffect(effect),
+          groupLabel: `${waterFieldNames[effect.from]} → ${waterFieldNames[effect.to]}`,
           value: effect.amount,
         });
         break;
@@ -490,11 +527,16 @@ function outputChannels(effects: readonly Effect[]): VectorChannel[] {
         }
         break;
       case 'population-state':
+        if (effect.grainDelivery) {
+          const load = effect.grainDelivery;
+          channels.push({ key: `grain:${load.from}:${load.to}:${effect.group}`, groupKey: 'grain.delivered',
+            groupLabel: 'Grain delivered (kg)', value: foodMassKg(load.amount) });
+        }
         for (const [field, change] of Object.entries(effect.change)) {
           channels.push({
             key: `population-state:${effect.group}:${field}`,
             groupKey: `population.state.${field}`,
-            groupLabel: `Group ${words(field)} Change`, value: change * effect.amount,
+            groupLabel: `Group ${words(field)} Change`, value: change * effect.amount, perRecipient: change,
           });
         }
         break;
@@ -545,28 +587,24 @@ function outputDifferences(
   return byGroup;
 }
 
-function getAtPath(root: unknown, path: string): unknown {
-  let cursor: unknown = root;
-  for (const part of path.split('.')) {
-    cursor = (cursor as Record<string, unknown>)[part];
-  }
-  return cursor;
-}
-
-function setAtPath(root: unknown, path: string, value: number | boolean): void {
+/** Copy just the branch being perturbed. Sibling branches retain their immutable phase values. */
+function withInput<T>(root: T, path: string, value: number | boolean): T {
   const parts = path.split('.');
-  let cursor = root as Record<string, unknown>;
-  for (const part of parts.slice(0, -1)) {
-    cursor = cursor[part] as Record<string, unknown>;
+  function replace(node: unknown, depth: number): unknown {
+    if (depth === parts.length) return value;
+    const source = node as Record<string, unknown>, key = parts[depth];
+    const copy = (Array.isArray(node) ? [...node] : { ...source }) as Record<string, unknown>;
+    copy[key] = replace(source[key], depth + 1);
+    return Object.freeze(copy);
   }
-  cursor[parts[parts.length - 1]] = value;
+  return replace(root, 0) as T;
 }
 
 function perturbationFor(input: ConcreteInput): Perturbation | undefined {
   if (typeof input.value === 'boolean') {
     return {
       value: !input.value,
-      delta: 1,
+      delta: input.value ? -1 : 1,
       label: `${input.value ? 'true' : 'false'} → ${input.value ? 'false' : 'true'}`,
     };
   }
@@ -596,30 +634,18 @@ function runPerturbedRule(
   rule: Rule,
   input: ConcreteInput,
   perturbation: Perturbation,
+  startingCache: ReturnType<typeof buildStepCache>,
 ): Effect[] {
-  const model = structuredClone(phase.before);
-  const cache = structuredClone(buildStepCache(game.model));
+  const frozen = input.source === 'model' ? withInput(phase.before, input.path, perturbation.value) : phase.before;
+  const frozenCache = input.source === 'cache' ? withInput(startingCache, input.path, perturbation.value) : startingCache;
   const lastEvents = { ...game.lastEvents };
   const randomOverride = new Map<string, number>();
-
-  if (input.source === 'model') {
-    const current = getAtPath(model, input.path);
-    if (typeof current === 'number' || typeof current === 'boolean') {
-      setAtPath(model, input.path, perturbation.value);
-    }
-  } else if (input.source === 'cache') {
-    const current = getAtPath(cache, input.path);
-    if (typeof current === 'number' || typeof current === 'boolean') {
-      setAtPath(cache, input.path, perturbation.value);
-    }
-  } else if (input.source === 'lastEvents') {
+  if (input.source === 'lastEvents') {
     lastEvents[input.path] = perturbation.value as number;
-  } else {
+  } else if (input.source === 'random') {
     randomOverride.set(input.path, perturbation.value as number);
   }
 
-  const frozen = deepFreeze(model);
-  const frozenCache = deepFreeze(cache);
   const randomNamespace = rule.randomNamespace ?? rule.id;
   return rule.run({
     model: frozen,
@@ -636,48 +662,54 @@ function runPerturbedRule(
 function effectCellActivity(
   effects: readonly Effect[],
   model: DeepReadonly<Model>,
+  allocated?: Float64Array,
 ): Map<number, number> {
   const activity = new Map<number, number>();
   const add = (cell: number, value: number) => {
     activity.set(cell, (activity.get(cell) ?? 0) + value);
   };
 
-  for (const effect of effects) {
+  for (const [index, effect] of effects.entries()) {
+    const amount = allocated?.[index] ?? ('amount' in effect ? effect.amount : 0);
+    if ('amount' in effect && amount === 0) continue;
     switch (effect.kind) {
       case 'delta': {
         const baseline = Math.abs(model.cells[effect.cell]?.[effect.field] ?? 0);
-        add(effect.cell, Math.abs(effect.amount) / Math.max(baseline, 0.01));
+        add(effect.cell, Math.abs(amount) / Math.max(baseline, 0.01));
         break;
       }
+      case 'water-transfer':
+        add(effect.cell, amount / Math.max(1, model.cells[effect.cell][effect.from]));
+        break;
       case 'transfer': {
         if (typeof effect.from === 'number') {
           const stock = Math.abs(model.cells[effect.from]?.[effect.resource] ?? 0);
-          add(effect.from, effect.amount / Math.max(stock, 1));
+          add(effect.from, amount / Math.max(stock, 1));
         }
         if (typeof effect.to === 'number') {
           const stock = Math.abs(model.cells[effect.to]?.[effect.resource] ?? 0);
-          add(effect.to, effect.amount / Math.max(stock, 1));
+          add(effect.to, amount / Math.max(stock, 1));
         }
         break;
       }
       case 'trade': {
         const sellerStock = Math.abs(model.cells[effect.from]?.[effect.resource] ?? 0);
         const buyerStock = Math.abs(model.cells[effect.to]?.[effect.resource] ?? 0);
-        add(effect.from, effect.amount / Math.max(sellerStock, 1));
-        add(effect.to, effect.amount / Math.max(buyerStock, 1));
+        add(effect.from, amount / Math.max(sellerStock, 1));
+        add(effect.to, amount / Math.max(buyerStock, 1));
         break;
       }
       case 'event':
         for (const cell of effect.evidence.cells) add(cell, 1);
         break;
       case 'population-transfer':
-        add(effect.from, effect.amount / Math.max(1, model.cells[effect.from].population));
-        add(effect.to, effect.amount / Math.max(1, model.cells[effect.to].population));
+        add(effect.from, amount / Math.max(1, model.cells[effect.from].population));
+        add(effect.to, amount / Math.max(1, model.cells[effect.to].population));
         break;
       case 'population-transition':
       case 'population-state':
       case 'population-delta':
-        add(effect.cell, effect.amount / Math.max(1, model.cells[effect.cell].population));
+        add(effect.cell, amount / Math.max(1, model.cells[effect.cell].population));
         break;
       case 'budget':
       case 'repayDebt':
@@ -692,6 +724,7 @@ function chooseInputs(
   reads: readonly ConcreteInput[],
   effects: readonly Effect[],
   model: DeepReadonly<Model>,
+  cell?: number,
 ): ConcreteInput[] {
   const activity = effectCellActivity(effects, model);
   const focusCells = new Set(
@@ -701,6 +734,10 @@ function chooseInputs(
       .map(([cell]) => cell),
   );
   const byGroup = new Map<string, ConcreteInput[]>();
+  if (cell !== undefined) {
+    focusCells.add(cell);
+    for (const neighbor of model.neighbors[cell]) focusCells.add(neighbor);
+  }
 
   for (const input of reads.filter(item => item.perturbable)) {
     const list = byGroup.get(input.groupKey) ?? [];
@@ -710,8 +747,10 @@ function chooseInputs(
 
   const selected: ConcreteInput[] = [];
   for (const list of byGroup.values()) {
-    const focused = list.filter(input => input.cell === undefined || focusCells.has(input.cell));
+    const focused = list.filter(input => input.cell === undefined || focusCells.has(input.cell)
+      || (input.otherCell !== undefined && focusCells.has(input.otherCell)));
     const candidates = focused.length ? focused : list;
+    if (cell !== undefined) candidates.sort((a, b) => Number(b.cell === cell || b.otherCell === cell) - Number(a.cell === cell || a.otherCell === cell));
     selected.push(...candidates.slice(0, MAX_INPUTS_PER_GROUP));
   }
 
@@ -724,15 +763,17 @@ function concreteResponses(
   rule: Rule,
   baselineEffects: readonly Effect[],
   inputs: readonly ConcreteInput[],
+  cell?: number,
 ): ConcreteResponse[] {
+  const startingCache = buildStepCache(game.model);
   return inputs.flatMap(input => {
     const perturbation = perturbationFor(input);
     if (!perturbation || Math.abs(perturbation.delta) < 1e-12) return [];
-    const effects = runPerturbedRule(game, phase, rule, input, perturbation);
+    const effects = runPerturbedRule(game, phase, rule, input, perturbation, startingCache);
     return [{
       input,
       perturbation,
-      byOutput: outputDifferences(baselineEffects, effects),
+      byOutput: outputDifferences(baselineEffects, effectsForTile(effects, cell)),
     }];
   });
 }
@@ -740,18 +781,22 @@ function concreteResponses(
 function buildOutputs(effects: readonly Effect[]): OutputGroup[] {
   const groups = new Map<string, OutputGroup>();
   for (const channel of outputChannels(effects)) {
+    const reading = channel.perRecipient ?? channel.value;
     const current = groups.get(channel.groupKey) ?? {
       key: channel.groupKey,
       label: channel.groupLabel,
       effects: 0,
       magnitude: 0,
+      minimum: reading, maximum: reading,
     };
     current.effects += 1;
     current.magnitude += Math.abs(channel.value);
+    current.minimum = Math.min(current.minimum, reading);
+    current.maximum = Math.max(current.maximum, reading);
     groups.set(channel.groupKey, current);
   }
 
-  return [...groups.values()].slice(0, MAX_OUTPUT_GROUPS);
+  return [...groups.values()];
 }
 
 function buildJacobian(
@@ -774,11 +819,12 @@ function buildJacobian(
       const derivative = difference.absolute / Math.max(Math.abs(item.perturbation.delta), 1e-12);
       const pairKey = `${item.input.groupKey}→${outputKey}`;
       const current = responseByPair.get(pairKey);
-      if (!current || derivative > current.derivative) {
+      if (difference.absolute <= 1e-12) continue;
+      if (!current || difference.absolute > current.response) {
         responseByPair.set(pairKey, {
           derivative,
           response: difference.absolute,
-          signed: difference.signed,
+          signed: difference.signed * Math.sign(item.perturbation.delta),
           example: item.input.example,
           nudge: item.perturbation.label,
         });
@@ -789,13 +835,13 @@ function buildJacobian(
   const maxByOutput = new Map<string, number>();
   for (const [pairKey, response] of responseByPair) {
     const outputKey = pairKey.split('→')[1];
-    maxByOutput.set(outputKey, Math.max(maxByOutput.get(outputKey) ?? 0, response.derivative));
+    maxByOutput.set(outputKey, Math.max(maxByOutput.get(outputKey) ?? 0, response.response));
   }
 
   const cells: JacobianCell[] = [];
   for (const [pairKey, response] of responseByPair) {
     const [inputKey, outputKey] = pairKey.split('→');
-    const strength = response.derivative / Math.max(maxByOutput.get(outputKey) ?? 0, 1e-12);
+    const strength = response.response / Math.max(maxByOutput.get(outputKey) ?? 0, 1e-12);
     const sign = response.response < 1e-12
       ? 'none'
       : Math.abs(response.signed) < response.response * 0.25
@@ -840,8 +886,7 @@ function buildJacobian(
       ...cells.filter(cell => cell.inputKey === key).map(cell => cell.strength),
     ),
     example: groupReads[0].example,
-  })).sort((a, b) => b.importance - a.importance || b.reads - a.reads)
-    .slice(0, MAX_INPUT_GROUPS);
+  })).sort((a, b) => b.importance - a.importance || b.reads - a.reads);
 
   const visibleInputKeys = new Set(inputs.map(input => input.key));
   return {
@@ -869,10 +914,14 @@ function buildStructuralInputs(reads: readonly ConcreteInput[]): InputGroup[] {
   }));
 }
 
-function outputKeyForEffect(effect: Effect): string {
+export function outputKeyForEffect(effect: Effect): string {
   switch (effect.kind) {
     case 'delta': return `delta.${effect.field}`;
-    case 'transfer': return `transfer.${effect.resource}`;
+    case 'transfer':
+      if (effect.resource === 'cash' && effect.tax) return `transfer.cash.${effect.tax}Tax`;
+      if (effect.resource === 'cash' && effect.service) return 'transfer.cash.patrol';
+      return `transfer.${effect.resource}`;
+    case 'water-transfer': return `water.${effect.from}.${effect.to}`;
     case 'repayDebt': return 'repayDebt.amount';
     case 'trade': return `trade.${effect.resource}.amount`;
     case 'budget': return 'budget.debtDelta';
@@ -887,24 +936,31 @@ function outputKeyForEffect(effect: Effect): string {
 function buildFootprint(
   effects: readonly Effect[],
   model: DeepReadonly<Model>,
+  allocated: Float64Array,
 ): { cells: FootprintCell[]; flows: FootprintFlow[] } {
-  const activity = effectCellActivity(effects, model);
+  const activity = effectCellActivity(effects, model, allocated);
   const maxActivity = Math.max(0, ...activity.values());
-  const outputsByCell = new Map<number, Set<string>>();
-  const addOutput = (cell: number, key: string) => {
-    const set = outputsByCell.get(cell) ?? new Set<string>();
-    set.add(key);
-    outputsByCell.set(cell, set);
+  const outputsByCell = new Map<number, Map<string, number>>();
+  const maximum = new Map<string, number>();
+  const addOutput = (cell: number, key: string, value: number) => {
+    if (value === 0) return;
+    const outputs = outputsByCell.get(cell) ?? new Map<string, number>();
+    const total = (outputs.get(key) ?? 0) + Math.abs(value);
+    outputs.set(key, total);
+    outputsByCell.set(cell, outputs);
+    maximum.set(key, Math.max(maximum.get(key) ?? 0, total));
   };
   const flows: FootprintFlow[] = [];
 
   effects.forEach((effect, index) => {
+    const amount = allocated[index];
+    if ('amount' in effect && amount === 0) return;
     const outputKey = outputKeyForEffect(effect);
-    if (effect.kind === 'delta') {
-      addOutput(effect.cell, outputKey);
+    if (effect.kind === 'delta' || effect.kind === 'water-transfer') {
+      addOutput(effect.cell, outputKey, amount);
     } else if (effect.kind === 'transfer') {
-      if (typeof effect.from === 'number') addOutput(effect.from, outputKey);
-      if (typeof effect.to === 'number') addOutput(effect.to, outputKey);
+      if (typeof effect.from === 'number') addOutput(effect.from, outputKey, amount);
+      if (typeof effect.to === 'number') addOutput(effect.to, outputKey, amount);
       if (typeof effect.from === 'number' && typeof effect.to === 'number') {
         flows.push({
           key: `transfer:${index}`,
@@ -912,39 +968,53 @@ function buildFootprint(
           to: effect.to,
           outputKey,
           label: `${words(effect.resource)} flow`,
-          amount: effect.amount,
+          amount, field: effect.resource,
           score: 0,
         });
       }
     } else if (effect.kind === 'trade') {
-      addOutput(effect.from, outputKey);
-      addOutput(effect.to, outputKey);
+      addOutput(effect.from, outputKey, amount);
+      addOutput(effect.to, outputKey, amount);
+      // Price activity weighs each executed price by the amount that changed hands.
+      addOutput(effect.from, `trade.${effect.resource}.price`, amount * effect.price);
+      addOutput(effect.to, `trade.${effect.resource}.price`, amount * effect.price);
       flows.push({
         key: `trade:${index}`,
         from: effect.from,
         to: effect.to,
         outputKey,
         label: `${words(effect.resource)} trade`,
-        amount: effect.amount,
+        amount, field: effect.resource,
         score: 0,
       });
     } else if (effect.kind === 'population-transfer') {
-      addOutput(effect.from, outputKey);
-      addOutput(effect.to, outputKey);
+      addOutput(effect.from, outputKey, amount);
+      addOutput(effect.to, outputKey, amount);
       flows.push({
         key: `population-transfer:${index}`,
         from: effect.from,
         to: effect.to,
         outputKey,
         label: 'Population group flow',
-        amount: effect.amount,
+        amount, field: 'count',
         score: 0,
       });
     } else if (effect.kind === 'population-transition'
       || effect.kind === 'population-state' || effect.kind === 'population-delta') {
-      addOutput(effect.cell, outputKey);
+      if (effect.kind === 'population-delta') addOutput(effect.cell, outputKey, amount);
+      else if (effect.kind === 'population-state') {
+        for (const [field, delta] of Object.entries(effect.change)) addOutput(effect.cell, `${outputKey}.${field}`, amount * delta);
+        const load = effect.grainDelivery;
+        if (load && amount > 0) {
+          const fraction = amount / effect.amount, kg = foodMassKg(load.amount) * fraction;
+          addOutput(load.from, 'grain.delivered', kg);
+          addOutput(load.to, 'grain.delivered', kg);
+          flows.push({ key: `grain:${index}`, from: load.from, to: load.to, outputKey: 'grain.delivered',
+            label: 'Delivered grain', amount: load.amount * fraction, field: 'foodTraded', score: 0 });
+        }
+      } else for (const field of Object.keys(effect.transition)) addOutput(effect.cell, `${outputKey}.${field}`, amount);
     } else if (effect.kind === 'event') {
-      for (const cell of effect.evidence.cells) addOutput(cell, outputKey);
+      for (const cell of effect.evidence.cells) addOutput(cell, outputKey, 1);
     }
   });
 
@@ -952,11 +1022,11 @@ function buildFootprint(
   for (const flow of flows) flow.score = Math.abs(flow.amount) / Math.max(maxFlow, 1e-12);
 
   return {
-    cells: [...activity.entries()].map(([id, score]) => ({
-      id,
-      score: score / Math.max(maxActivity, 1e-12),
-      outputKeys: [...(outputsByCell.get(id) ?? [])],
-    })),
+    cells: [...activity.entries()].map(([id, score]) => {
+      const amounts = outputsByCell.get(id) ?? new Map<string, number>();
+      return { id, score: score / Math.max(maxActivity, 1e-12), outputKeys: [...amounts.keys()],
+        outputScores: Object.fromEntries([...amounts].map(([key, value]) => [key, value / maximum.get(key)!])) };
+    }),
     flows,
   };
 }
@@ -1007,75 +1077,117 @@ function compareModels(
   return { changedCells, impacts };
 }
 
-function disabledRules(ruleId: string): Rule[] {
-  return defaultRules.map(rule => rule.id === ruleId
-    ? { ...rule, run: () => [] }
-    : rule);
-}
-
-function buildDownstream(game: Game, rule: Rule): DownstreamStage[] {
-  const baseline = traceStep(game);
-  const counterfactual = traceStep(game, disabledRules(rule.id));
-  const start = baseline.phases.findIndex(phase => phase.phase === rule.phase);
-  const stages: DownstreamStage[] = [];
-
-  for (let index = Math.max(0, start); index < baseline.phases.length; index += 1) {
-    const comparison = compareModels(
-      baseline.phases[index].after,
-      counterfactual.phases[index].after,
-    );
-    stages.push({
-      key: `this:${baseline.phases[index].phase}`,
-      month: 'this month',
-      phase: baseline.phases[index].phase,
-      changedCells: comparison.changedCells,
-      impacts: comparison.impacts.slice(0, 4),
-      magnitude: comparison.impacts[0]?.relative ?? 0,
-    });
+function compareTile(baseline: DeepReadonly<Model>, counterfactual: DeepReadonly<Model>, id: number, groupId?: number) {
+  const impacts: StateImpact[] = [];
+  function compare(field: Observation['field'], label: string, enabled: number, disabled: number) {
+    const absolute = Math.abs(enabled - disabled);
+    if (absolute <= 1e-10) return;
+    impacts.push({ label, absolute, relative: absolute / Math.max(Math.abs(enabled), Math.abs(disabled), 1e-9),
+      paired: { field, enabled, disabled } });
   }
-
-  if (!baseline.result.ended && !counterfactual.result.ended) {
-    const nextBaseline = traceStep(baseline.result);
-    const nextCounterfactual = traceStep(counterfactual.result);
-    for (let index = 0; index < nextBaseline.phases.length; index += 1) {
-      const comparison = compareModels(
-        nextBaseline.phases[index].after,
-        nextCounterfactual.phases[index].after,
-      );
-      stages.push({
-        key: `next:${nextBaseline.phases[index].phase}`,
-        month: 'next month',
-        phase: nextBaseline.phases[index].phase,
-        changedCells: comparison.changedCells,
-        impacts: comparison.impacts.slice(0, 4),
-        magnitude: comparison.impacts[0]?.relative ?? 0,
-      });
+  if (groupId === undefined) {
+    for (const field of MUTABLE_FIELDS) compare(field, words(field), baseline.cells[id][field], counterfactual.cells[id][field]);
+    const mean = (model: DeepReadonly<Model>, field: typeof POPULATION_STATE_FIELD_NAMES[number]) => {
+      const groups = model.populationGroups[id];
+      const population = groups.reduce((sum, group) => sum + group.count, 0);
+      if (!population) return undefined;
+      return groups.reduce((sum, group) => sum + group.count * readPopulationStateField(group, field), 0) / population;
+    };
+    for (const field of POPULATION_STATE_FIELD_NAMES) {
+      const enabled = mean(baseline, field), disabled = mean(counterfactual, field);
+      if (enabled !== undefined && disabled !== undefined) compare(field, `Resident mean · ${words(field)}`, enabled, disabled);
+    }
+    const departures = (model: DeepReadonly<Model>) => model.departures.reduce((sum, move) => sum + (move.cell === id ? move.count : 0), 0);
+    compare('count', 'Residents who emigrated this month', departures(baseline), departures(counterfactual));
+    const left = domesticMovementAt(baseline, id), right = domesticMovementAt(counterfactual, id);
+    compare('count', 'Domestic arrivals', left.arrived, right.arrived);
+    compare('count', 'Domestic departures', left.left, right.left);
+    compare('cash', 'Cash arriving with residents', left.received, right.received);
+    compare('cash', 'Cash leaving with residents', left.sent, right.sent);
+  } else {
+    // An ID from the starting world identifies the surviving part of that cohort on this tile.
+    // A branch can move, merge or split the cohort. There is no per-person reading for an absent ID.
+    const enabled = baseline.populationGroups[id].find(group => group.id === groupId);
+    const disabled = counterfactual.populationGroups[id].find(group => group.id === groupId);
+    compare('count', 'Cohort members here', enabled?.count ?? 0, disabled?.count ?? 0);
+    if (enabled && disabled) {
+      for (const field of POPULATION_STATE_FIELD_NAMES) {
+        compare(field, words(field), readPopulationStateField(enabled, field), readPopulationStateField(disabled, field));
+      }
+      compare('employed', 'Employment', Number(enabled.employed), Number(disabled.employed));
     }
   }
+  impacts.sort((a, b) => b.relative - a.relative);
+  return { changedCells: impacts.length ? 1 : 0, impacts };
+}
 
-  return stages.filter((stage, index) => index === 0 || stage.impacts.length > 0);
+function* recordedPhases(trace: StepTrace): Generator<SettledPhase, Game> {
+  for (const phase of trace.phases) yield { phase: phase.phase, model: phase.after };
+  return trace.result;
+}
+
+export function buildDownstream(game: Game, rule: Rule, recorded?: StepTrace, cell?: number, group?: number): DownstreamStage[] {
+  const stages: DownstreamStage[] = [];
+  let enabled = recorded ? recordedPhases(recorded) : settledPhases(game);
+  let disabled = settledPhases(game, rulesFor(game.model), rule.id);
+  let measuring = false;
+  for (const month of ['this', 'next'] as const) {
+    let a = enabled.next(), b = disabled.next();
+    while (!a.done && !b.done) {
+      const { phase, model } = a.value;
+      if (phase !== b.value.phase) throw new Error('Compared simulations reached different phases.');
+      measuring ||= phase === rule.phase;
+      if (measuring) {
+        const { changedCells, impacts } = cell === undefined
+          ? compareModels(model, b.value.model) : compareTile(model, b.value.model, cell, group);
+        if (!stages.length || impacts.length) {
+          stages.push({ key: `${month}:${phase}`, month: month === 'this' ? 'this month' : 'next month',
+            phase, changedCells, impacts, magnitude: impacts[0]?.relative ?? 0 });
+        }
+      }
+      a = enabled.next();
+      b = disabled.next();
+    }
+    if (!a.done || !b.done) throw new Error('Compared simulations ended in different phases.');
+    if (a.value.ended || b.value.ended || month === 'next') break;
+    enabled = settledPhases(a.value);
+    disabled = settledPhases(b.value);
+  }
+  return stages;
 }
 
 export function analyzeRule(
   game: Game,
   phase: PhaseTrace,
   ruleId: string,
+  includeDownstream = true,
+  cell?: number,
 ): RuleAnalysis | undefined {
-  const rule = defaultRules.find(candidate => candidate.id === ruleId);
+  const rule = rulesFor(game.model).find(candidate => candidate.id === ruleId);
   if (!rule) return undefined;
 
   const tracked = runTrackedRule(game, phase, rule);
-  const selectedInputs = chooseInputs(tracked.reads, tracked.effects, phase.before);
+  const measured = effectsForTile(tracked.effects, cell);
+  const selectedInputs = chooseInputs(tracked.reads, measured, phase.before, cell);
   const responses = concreteResponses(
     game,
     phase,
     rule,
-    tracked.effects,
+    measured,
     selectedInputs,
+    cell,
   );
-  const outputs = buildOutputs(tracked.effects);
+  const outputs = buildOutputs(measured);
   const jacobian = buildJacobian(tracked.reads, responses, outputs);
-  const footprint = buildFootprint(tracked.effects, phase.before);
+  const recordedRule = phase.rules.find(item => item.id === ruleId)!;
+  const footprint = buildFootprint(recordedRule.effects, phase.before, recordedRule.allocated);
+  const responsivePaths: Record<string, string[]> = {};
+  for (const { input, byOutput } of responses) {
+    if (![...byOutput.values()].some(difference => difference.absolute > 1e-12)) continue;
+    const path = input.path.replace(/^populationGroups\.(\d+)\.(\d+)\./, (_match, place, index) =>
+      `populationGroups.${place}.g${phase.before.populationGroups[Number(place)][Number(index)].id}.`);
+    (responsivePaths[input.groupKey] ??= []).push(`${input.source}:${path}`);
+  }
 
   return {
     ruleId: rule.id,
@@ -1087,8 +1199,19 @@ export function analyzeRule(
     jacobian: jacobian.cells,
     footprintCells: footprint.cells,
     footprintFlows: footprint.flows,
-    downstream: buildDownstream(game, rule),
+    downstream: includeDownstream ? buildDownstream(game, rule, undefined, cell) : [],
     analyzedReads: selectedInputs.length,
     totalReads: tracked.reads.filter(read => read.category !== 'structure').length,
+    responsivePaths,
   };
+}
+
+export function effectTouchesTile(effect: Effect, id: number): boolean {
+  if (effect.kind === 'population-state' && effect.grainDelivery) return effect.cell === id || effect.grainDelivery.from === id;
+  if ('cell' in effect) return effect.cell === id;
+  if ('from' in effect) return effect.from === id || effect.to === id;
+  return effect.kind === 'event' && effect.evidence.cells.includes(id);
+}
+function effectsForTile(effects: readonly Effect[], cell?: number): readonly Effect[] {
+  return cell === undefined ? effects : effects.filter(effect => effectTouchesTile(effect, cell));
 }

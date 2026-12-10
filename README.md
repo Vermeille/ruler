@@ -1,6 +1,8 @@
 # Commonwealth
 
-A playable Vue 3 + TypeScript political simulator. Govern a procedurally generated country for a 48-month mandate, then read how different communities remember it. No AI service, API key, backend, or account is needed.
+Run `npm run dev` at the repository root to play Commonwealth.
+
+Commonwealth opens on **The grain country**, a twenty-year simulation of a farming society. Watch a generation grow up on a seeded island. Settlements exchange grain through local markets, and repeated deliveries wear paths into the land. The game runs in the browser.
 
 ```sh
 npm install
@@ -9,8 +11,27 @@ npm run dev
 
 Open the local URL printed by Vite (normally http://localhost:5173). `npm run build` type-checks the Vue single-file components and produces a static site in `dist/`; `npm run preview` serves that build. Node 18.19+ is supported.
 
-## Playing
+Choose **English** or **Français** under **⋯ → Session options → Language**. The game uses a supported browser language on the first visit and remembers your selection in that browser.
 
+To run the production build with Docker, build the image from the repository root and start it on port 8080:
+
+```sh
+docker build -t commonwealth .
+docker run --rm -p 127.0.0.1:8080:80 commonwealth
+```
+
+Open `http://localhost:8080` to play. To continue a mandate from a different host or port, export its save and import it at the new address.
+
+## Playing the grain country
+
+- Select a tile in **Field atlas**, or pick one of the fields listed in the inspector. Inspect its soil water, hectares, harvest and the grain a particular household can afford.
+- Use **Next month**, **Advance a season** or **Advance a year**. Under **Grain routes**, select either end of a shipment to inspect the seller, buyer, freight paid and carrying capacity. Each load crosses one neighboring link at a time.
+- Open **Inspect simulation rules** from a field. Select a rule to examine its inputs, outputs and settled effects. At the end of twenty years the harvest record totals births, hunger deaths, harvests, meals and carried grain.
+- **New country** replays a seed or opens one of the other scenarios. Progress saves automatically and validated JSON saves can be exported and restored.
+
+## Other scenarios
+
+- Choose **The Lean Season** in **New country** for a one-year harvest mandate on `red-fennel`. The opening survey locates the damaged crop and measures the grain still in store. Follow the district’s needs, repair its market road or fund farm employment through the cabinet. The closing report identifies the town and month with the lowest ration. The four-year open country remains available in **New country**.
 - Click a mapxel, drag a rectangle, or choose a region. Shift-click adds/removes cells. Eight map layers expose local differences.
 - Use the cabinet to change taxes, fund seven public services, grant local or national industry subsidies, build infrastructure, or enact laws. Every policy has a cost preview.
 - Advance a month or press play. Space toggles playback. Editing a policy pauses time. Look at several months of change before drawing conclusions.
@@ -23,6 +44,8 @@ Try a sports subsidy of ₡3 per worker in a region. Workers respond to relative
 ## Architecture
 
 The browser application is a Vue 3 app built from single-file components under `src/components/`. `src/App.vue` coordinates the major views and dialogs, while `src/composables/useGame.ts` owns browser-facing simulation state such as playback, selection, autosave, map settings, and theme. The canvas map remains an imperative renderer wrapped by `MapPanel.vue`; Vue owns its lifecycle and inputs rather than rewriting canvas drawing as DOM components.
+
+The player interface translates English messages at render time through `src/i18n/`. Add French entries to `src/i18n/fr.ts`, preserving numbered placeholders such as `{1}`. Missing translations fall back to the English message. Keep simulation values, IDs and save data independent of the display language.
 
 The simulation itself deliberately does **not** depend on Vue. The framework-independent core lives in `src/sim/`:
 
@@ -41,13 +64,13 @@ See [the simulation design](docs/SIMULATION.md) for units, economic assumptions,
 
 ## Simulation workbench
 
-The developer workbench exposes the engine's actual phase execution without changing the player UI. Start the normal dev server and open:
+Select a land tile and choose **Inspect simulation rules**. **Recorded chains** opens the journal for that place and month. Select an event to see which earlier records contributed, then follow a later consequence. **Rule interactions** previews the next month in a copy of the country. You can also launch a standalone workbench:
 
 ```text
 http://localhost:5173/?dev=1
 ```
 
-The workbench previews the next month without mutating its current game state. You can move through every phase, inspect each rule and its raw proposed effects, compare national summaries before and after settlement, inspect per-mapxel field changes, and see public-account updates, causal records, and generated articles. **Commit month** accepts the traced result and prepares the next tick.
+Select an output to see who reads it in later phases. The dependency horizon can extend three months to cover quarterly decisions. Select a proposal to compare its requested and allocated amounts. **Compare with this rule disabled** skips one execution in a copy and runs both countries forward. It reports quantities for the selected tile or resident group. **Return to map** takes you back to your original month.
 
 `traceStep()` is intentionally separate from the production `step()` entrypoint, and the test suite asserts that both produce exactly the same final `Game`. That equivalence test is the guardrail against a debug UI becoming its own subtly different simulation, a species of bug with a surprisingly healthy natural habitat.
 
@@ -63,8 +86,8 @@ npm run test:e2e         # player regressions plus simulation-workbench interact
 
 Linux browser testing also requires Chromium's system libraries (`npx playwright install-deps chromium`). To use an existing Chromium installation, set `COMMONWEALTH_CHROME` to its executable path. These are testing requirements; the game itself runs in a normal browser.
 
-The verified baseline across the three full-size calibration seeds finishes with 100% public-service funding, zero public debt, 99.7–99.8% food coverage, and 80.2–81.1% wellbeing. A separate test follows a 20-year baseline and a tiny perturbation; conditions settle instead of diverging. These are regression bounds for this fictional model, not a mathematical proof of global stability or a model of real-world policy.
+The regression suite follows a 20-year baseline and a matched perturbation. Shorter experiments compare transport, farmer grants, taxation, wage floors and public spending under different geographic and fiscal conditions. The scenario tests record where an intervention changes the outcome and where a buffer absorbs the shock.
 
 ## Scope
 
-This is a substantial first playable core. Four broad industries share local labor; household and business cash are aggregated per mapxel. Food is one staple commodity, materials are an aggregate, and restaurants/shops are represented by a business-viability index. News and community quotes use transparent predefined templates. There are no separate firms, named individual citizens, parliamentary factions, diplomacy, real AI calls, or multiplayer yet. The action and rule interfaces are intended to support further depth without coupling it to the browser interface.
+The grain country represents people in local cohorts that share an age, occupation and household archetype. Each cohort owns grain and crowns. The opening economy trades a single dry-grain staple. In the selectable political sandbox, four industries share local labor and household and business cash are pooled at the mapxel. News draws on templates and the game state.

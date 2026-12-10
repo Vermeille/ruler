@@ -1,22 +1,44 @@
-import { forecastBudgetForStep, debtLimitForStep } from '../budget';
+import { payableLocalTaxes, forecastBudgetForStep, debtLimitForStep, monthlyPayroll, monthlyWorkerGrants } from '../budget';
 import { clamp } from '../math';
-import { subsidyFor } from '../policy';
+import { LOCAL_SERVICE_PAY_SHARE } from '../patrols';
 import { resolveStepCache } from '../step-cache';
-import { SECTORS, type Effect, type Rule } from '../types';
+import type { Effect, Rule } from '../types';
 import { crowns } from '../units';
-import { isLand } from './helpers';
+import { delta, isLand, read } from './helpers';
 
 // [I] FISCAL-TAX1
+// [I] FISCAL-FOUNDATIONS1
 export const taxationRule: Rule = {
   id: 'state.taxation',
   direction: 'mapxel-to-mapxel',
   phase: 'taxation',
   description: 'Collect income and business taxes on measured output, limited by liquid private funds.',
-  run({ model }) {
+  run({ model, cache }) {
     const effects: Effect[] = [];
     let revenue = 0;
+    const workforce = model.society === 'foundations' ? resolveStepCache(model, cache).peopleByCell : undefined;
 
     for (const cell of model.cells.filter(isLand)) {
+      if (workforce) {
+        const residents = workforce[cell.id];
+        const payroll = monthlyPayroll(residents);
+        const payable = payableLocalTaxes(model, cell, payroll);
+        effects.push(delta(cell, 'taxablePayroll', crowns(payroll - cell.taxablePayroll)));
+        for (const [tax, policy, label] of [
+          ['income', 'incomeTax', 'Income tax'],
+          ['business', 'businessTax', 'Business tax'],
+        ] as const) {
+          const amount = payable[tax];
+          const evidence = {
+            title: `${label} collected in ${cell.name}`,
+            detail: `Gross personal earnings were ₡${payroll.toFixed(2)} and local output was ₡${cell.output.toFixed(2)}. The ${label.toLowerCase()} bill payable from the local private account was ₡${amount.toFixed(2)} before settlement.`,
+            cells: [cell.id], parents: [`policy:${policy}`],
+            reads: [read(cell, 'cash', 'Private cash before collection (crowns)'), read(cell, 'output', 'Gross local output (crowns/month)')],
+          };
+          effects.push({ kind: 'transfer', from: cell.id, to: 'treasury', resource: 'cash', tax, amount, evidence });
+        }
+        continue;
+      }
       const effectiveTaxRate = 0.7 * model.policy.incomeTax
         + 0.3 * model.policy.businessTax;
       const due = Math.max(0, Math.min(cell.cash, cell.output * effectiveTaxRate));
@@ -31,6 +53,7 @@ export const taxationRule: Rule = {
       });
     }
 
+    if (workforce) return effects;
     effects.push({
       kind: 'budget',
       value: {
@@ -85,6 +108,7 @@ export const financingRule: Rule = {
 // [I] FISCAL-FUNDING1
 // [I] FISCAL-SPENDING1
 // [I] FISCAL-REPAY1
+// [I] CRIME-PATROLHOURS1
 export const fiscalRule: Rule = {
   id: 'state.services',
   direction: 'mapxel-to-mapxel',
@@ -120,18 +144,21 @@ export const fiscalRule: Rule = {
     for (const cell of model.cells.filter(isLand)) {
       const people = peopleCache.peopleByCell[cell.id];
       const basicServices = people.population * serviceRate * funding;
-      const subsidyRate = SECTORS.reduce(
-        (sum, sector) => sum + people.occupationShares[sector] * subsidyFor(model, cell, sector),
-        0,
-      );
-      const subsidies = people.population * subsidyRate * funding;
+      const policing = people.population * model.policy.spending.police * funding;
+      const subsidies = monthlyWorkerGrants(model, cell, people) * funding;
 
+      if (policing > 0) effects.push({
+        kind: 'transfer', from: 'treasury', to: cell.id, resource: 'cash', service: 'patrolHours',
+        amount: crowns(policing * LOCAL_SERVICE_PAY_SHARE),
+        evidence: { title: `Patrol wages in ${cell.name}`, detail: 'The police allocation pays local officers for hours on patrol.',
+          cells: [cell.id], parents: ['policy:spending:police'] },
+      });
       effects.push({
         kind: 'transfer',
         from: 'treasury',
         to: cell.id,
         resource: 'cash',
-        amount: crowns(basicServices * 0.72 + subsidies),
+        amount: crowns((basicServices - policing) * LOCAL_SERVICE_PAY_SHARE + subsidies),
       });
       effects.push({
         kind: 'transfer',

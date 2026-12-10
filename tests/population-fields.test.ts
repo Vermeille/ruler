@@ -50,7 +50,10 @@ test('population field registry owns bounds, storage, merge tolerances, and disc
 
   assert.deepEqual([...POPULATION_STATE_FIELD_NAMES].sort(), [
     'age', 'approval', 'civicLiberty', 'education', 'environmentalism', 'health',
-    'income', 'solidarity', 'traditionalism', 'wealth', 'wellbeing',
+    'income', 'solidarity', 'traditionalism', 'wealth', 'wellbeing', 'usualReserves', 'financialStrain',
+    'grainStockKgPerPerson', 'grainInventoryCostPerPerson', 'grainEatenKgPerPerson', 'grainSoldKgPerPerson',
+    'grainReceiptsPerPerson', 'grainSpendingPerPerson', 'grainCostOfSalesPerPerson', 'freightEarningsPerPerson',
+    'grainFromOwnStockKgPerPerson', 'grainMealsCostPerPerson', 'missedRationDays', 'grainAskPerKg', 'priorGrainAskPerKg', 'priorGrainMarginPerPerson',
   ].sort());
   assert.deepEqual(Object.keys(POPULATION_STATE_FIELDS).sort(), [...POPULATION_STATE_FIELD_NAMES].sort());
 });

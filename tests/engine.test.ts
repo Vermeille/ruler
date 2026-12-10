@@ -4,7 +4,7 @@ import { createGame } from '../src/sim/world';
 import { assertModel, commitEffects, orderRules, step } from '../src/sim/engine';
 import { deepFreeze, randomAt, summarize } from '../src/sim/math';
 import { enact, parseCommand, previewActions, subsidyFor, validateAction } from '../src/sim/policy';
-import { defaultRules, migrationRule, productionRule, tradeRule } from '../src/sim/rules';
+import { defaultRules, exportReceiptsRule, migrationRule, outputRule, productionRule, tradeRule } from '../src/sim/rules';
 import { deserialize, serialize } from '../src/sim/save';
 import { mandateReport } from '../src/sim/narrative';
 import type { Action, Effect, Game, Rule } from '../src/sim/types';
@@ -85,7 +85,7 @@ test('neighbor trade and migration conserve resources and national population', 
   close(total(start, 'population'), total(moved, 'population')); close(cash(start), cash(moved), .001);
 });
 test('production has explicit resource sources and exports use an external account', () => {
-  const start = tiny(), next = step(start, [productionRule]);
+  const start = tiny(), next = step(start, [productionRule, outputRule, exportReceiptsRule]);
   close(total(next, 'food') - total(start, 'food'), next.model.cells.reduce((a, c) => a + c.foodMade, 0));
   close(cash(start), cash(next), .002);
   assert.ok(next.model.externalCash < start.model.externalCash);
@@ -168,8 +168,18 @@ test('save validation rejects invalid shapes, indices, policy, histories, refere
   ]) { const g = structuredClone(base); corrupt(g); assert.throws(() => deserialize(serialize(g))); }
   assert.throws(() => deserialize('{')); assert.throws(() => deserialize('{"version":999}'));
 });
+test('a save preserves last-bit terrain rounding across runtimes and rejects a different seeded landscape', () => {
+  const game = tiny('portable-landscape');
+  const cell = game.model.cells.find(place => place.biome === 'plain')!;
+  cell.elevation += Number.EPSILON;
+  cell.fertility -= Number.EPSILON;
+  assert.deepEqual(deserialize(serialize(game)), game);
+  cell.elevation += 1e-8;
+  assert.throws(() => deserialize(serialize(game)));
+});
 test('version-one saves migrate with initially unstressed land', () => {
-  const prior = JSON.parse(serialize(run(tiny('legacy-save'), 3)));
+  // Version one stored only place-level history. Population group IDs were introduced in version four.
+  const prior = JSON.parse(serialize(run(tiny('legacy-save'), 3, [tradeRule])));
   prior.version = 1;
   for (const c of prior.model.cells) { delete c.waterStress; delete c.starvationDeaths; delete c.scarcityPrice; }
   delete prior.initial.starvationDeaths;
@@ -177,7 +187,7 @@ test('version-one saves migrate with initially unstressed land', () => {
   delete prior.model.policy.laws.foodPriceControls;
   delete prior.model.policy.minimumWage;
   const restored = deserialize(JSON.stringify(prior));
-  assert.equal(restored.version, 4);
+  assert.equal(restored.version, 6);
   assert.equal(restored.model.policy.minimumWage, 0);
   assert.ok(restored.model.cells.every(c => c.waterStress === 0));
   assert.ok(restored.model.cells.every(c => c.starvationDeaths === 0));
@@ -186,11 +196,11 @@ test('version-one saves migrate with initially unstressed land', () => {
   assert.equal(restored.history.at(-1)!.summary.starvationDeaths, 0);
 });
 test('version-two saves migrate with an unregulated wage floor', () => {
-  const prior = JSON.parse(serialize(run(tiny('legacy-wage'), 3)));
+  const prior = JSON.parse(serialize(run(tiny('legacy-wage'), 3, [tradeRule])));
   prior.version = 2;
   delete prior.model.policy.minimumWage;
   const restored = deserialize(JSON.stringify(prior));
-  assert.equal(restored.version, 4);
+  assert.equal(restored.version, 6);
   assert.equal(restored.model.policy.minimumWage, 0);
 });
 test('enacting food price controls caps posted local prices and survives a save', () => {

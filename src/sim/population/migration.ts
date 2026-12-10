@@ -1,4 +1,5 @@
 import { clamp } from '../math';
+import { residentIncomeTaxRate } from '../budget';
 import { resolveStepCache } from '../step-cache';
 import type {
   Archetype,
@@ -10,18 +11,12 @@ import type {
   Rule,
   StepCache,
 } from '../types';
-import {
-  crowns,
-  crownsPerMonth,
-  foodPrice,
-  outputPerPerson,
-  people,
-  relativeFoodPrice,
-} from '../units';
 import { isLand } from '../rules/helpers';
 import { archetypeAt } from './archetypes';
+import { domesticMoveKey, movingCashClaim } from './domestic-moves';
 import { viabilityOf } from './employment';
 import { quantizeCohortFlow } from './resolution';
+import { cultureAccess, foodAccess, housingAccess, localEarnings, needWeights, purchasingPower, takeHomePay } from './living-conditions';
 
 type MigrationRandom = (cell: number, channel?: string) => number;
 
@@ -42,44 +37,25 @@ function migrationAppeal(
   jobChance: number,
   culture: number,
   atHome: boolean,
+  incomeTax: number,
 ): number {
-  const wealthBuffer = clamp(group.wealth / 35);
   const employment = atHome ? (group.employed ? 1 : 0.2) : 0.2 + jobChance * 0.8;
   const expectedIncome = atHome
     ? group.income
-    : outputPerPerson(crownsPerMonth(cell.output), people(population))
-      * (0.8 + group.education * 0.3) * jobChance;
-  const normalizedFoodPrice = relativeFoodPrice(foodPrice(cell.price));
-  const purchasingPower = clamp(
-    (expectedIncome + Math.min(group.wealth, 30) * 0.08) / (6 * normalizedFoodPrice),
-  );
-  const food = clamp(
-    cell.foodSecurity
-      + wealthBuffer * 0.08
-      - Math.max(0, normalizedFoodPrice - 1) * (1 - wealthBuffer) * 0.12,
-  );
+    : localEarnings(cell.output, population, group.education) * jobChance;
+  const purchasing = purchasingPower(takeHomePay(expectedIncome, incomeTax), group.wealth, cell.price);
+  const food = foodAccess(cell.foodSecurity, cell.price, group.wealth);
   const health = atHome ? group.health : cell.health;
-  const needs = archetype.needs;
-  const weight = needs.food
-    + needs.income
-    + needs.employment
-    + needs.health
-    + needs.safety
-    + needs.housing
-    + needs.education
-    + needs.environment
-    + needs.culture;
-  const lived = (
-    needs.food * food
-    + needs.income * purchasingPower
+  const needs = needWeights(archetype.needs);
+  const lived = needs.food * food
+    + needs.income * purchasing
     + needs.employment * employment
     + needs.health * health
     + needs.safety * (1 - cell.crime)
-    + needs.housing * clamp(1 - population / 20_000)
+    + needs.housing * housingAccess(population)
     + needs.education * cell.education
     + needs.environment * (1 - cell.pollution)
-    + needs.culture * culture
-  ) / weight;
+    + needs.culture * culture;
 
   return lived + communityMood * 0.25;
 }
@@ -92,7 +68,7 @@ function planMigration(
   if (model.tick % 3 !== 0) return [];
 
   const planned: PlannedMigration[] = [];
-  const culture = clamp(0.5 + model.policy.spending.culture * model.budget.funding);
+  const culture = cultureAccess(model);
   const viability = model.cells.map(cell => (
     cell.biome === 'water'
       ? undefined
@@ -118,6 +94,7 @@ function planMigration(
         originJobChance,
         culture,
         true,
+        residentIncomeTaxRate(model, from),
       );
       let bestCell: DeepReadonly<Mapxel> | undefined;
       let bestAdvantage = -Infinity;
@@ -136,6 +113,7 @@ function planMigration(
           jobChance,
           culture,
           false,
+          residentIncomeTaxRate(model, to),
         ) - originAppeal;
         if (
           advantage > bestAdvantage
@@ -173,7 +151,7 @@ function planMigration(
         evidence: amount >= 0.5
           ? {
               title: `${from.name}: archetype #${group.archetype} moves toward ${bestCell.name}`,
-              detail: `${amount.toFixed(1)} people move because this group values the destination more under its own needs and circumstances. Employment status, income, reserves, mobility, community attachment, prices, services, safety, and environment all contribute.`,
+              detail: 'The group preferred the destination given its employment, reserves, community ties and local living conditions.',
               cells: [from.id, bestCell.id],
               reads: [
                 { cell: from.id, group: group.id, field: 'wealth', label: 'Group reserves' },
@@ -222,29 +200,21 @@ export const migrationRule: Rule = {
 export const migrationCashRule: Rule = {
   id: 'population.migration-cash',
   direction: 'people-to-mapxel',
-  randomNamespace: 'population.migration',
-  phase: 'migration',
+  phase: 'migrationAccounts',
   description: 'The residents who move carry a proportional share of local private cash with them.',
-  run({ model, cache, random }) {
-    const peopleCache = resolveStepCache(model, cache);
-    const byRoute = new Map<string, { from: number; to: number; amount: number }>();
-    for (const move of planMigration(model, peopleCache, random)) {
-      const key = `${move.from}:${move.to}`;
-      const route = byRoute.get(key);
-      if (route) route.amount += move.amount;
-      else byRoute.set(key, { from: move.from, to: move.to, amount: move.amount });
-    }
-
-    return [...byRoute.values()].map(route => ({
+  run({ model }) {
+    return model.domesticMoves.flatMap((move, entry) => move.cashPaid > 0 || move.cashPerPerson === 0 ? [] : [{
       kind: 'transfer' as const,
-      from: route.from,
-      to: route.to,
+      from: move.from,
+      to: move.to,
       resource: 'cash' as const,
-      amount: crowns(
-        route.amount
-          * Math.max(0, model.cells[route.from].cash)
-          / Math.max(1e-12, peopleCache.peopleByCell[route.from].population),
-      ),
-    }));
+      amount: movingCashClaim(move),
+      domesticMove: entry,
+      evidence: {
+        title: 'Moving households take their share of local reserves',
+        detail: `Group #${move.group} moved with a claim of ₡${move.cashPerPerson.toFixed(2)} per resident, based on the private cash at its origin when it left.`,
+        cells: [move.from, move.to], parents: [domesticMoveKey(model.tick, entry)],
+      },
+    }]);
   },
 };

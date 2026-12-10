@@ -1,5 +1,9 @@
 # Migration
 
+[I] MIGRATION-OVERSEAS1: an adult with an occupational background can accept an overseas offer when a year's extra take-home pay covers an affordable journey to the port. Offers, mobility, attachment and freedom of movement determine who gets to leave.
+
+[I] MIGRATION-OVERSEASCASH1: actual emigrants enter the external population account and carry available savings from the domestic cash pool to the external account.
+
 [I] MIGRATION-NEEDS1: adults compare nearby places through the needs of their archetype, including food, income, employment, health, safety, housing, education, environment, and culture.
 
 [I] MIGRATION-MOOD1: a place is more attractive to a group when the local community's wellbeing is higher.

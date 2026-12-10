@@ -1,8 +1,10 @@
 import { randomAt } from '../sim/math';
+import { grainRouteKey } from '../sim/grain-routes';
 import { populationStateFieldSpec } from '../sim/population/fields';
-import { defaultRules } from '../sim/rules';
+import { rulesFor } from '../sim/rules';
 import { buildStepCache } from '../sim/step-cache';
-import { traceStep, type PhaseTrace } from '../sim/trace';
+import { effectTouchesTile, outputKeyForEffect } from './rule-analysis';
+import { traceStep, type PhaseTrace, type RuleTrace, type StepTrace } from '../sim/trace';
 import {
   PHASES,
   type Account,
@@ -39,7 +41,7 @@ export interface RuleProducer {
   key: string;
   ruleId: string;
   phase: string;
-  month: 'this month' | 'previous month';
+  month: 'this month' | 'earlier cycle candidate';
   strength: number;
   paths: InfluencePath[];
 }
@@ -61,6 +63,9 @@ const CACHE_DEPENDENCIES: Record<string, readonly string[]> = {
   adultPopulation: ['count', 'lifeStage'],
   employedAdults: ['count', 'lifeStage', 'employed'],
   workerPopulation: ['count', 'lifeStage', 'employed', 'occupation'],
+  occupationCounts: ['count', 'lifeStage', 'employed', 'occupation'],
+  occupationShares: ['count', 'lifeStage', 'employed', 'occupation'],
+  laborCapacity: ['count', 'lifeStage', 'employed', 'occupation', 'health'],
   employmentRate: ['count', 'lifeStage', 'employed'],
   childShare: ['count', 'lifeStage'],
   seniorShare: ['count', 'lifeStage'],
@@ -88,7 +93,10 @@ function trackedObject<T extends object>(
     get(target, property, receiver) {
       const result = Reflect.get(target, property, receiver) as unknown;
       if (typeof property === 'symbol') return result;
-      const path = prefix ? `${prefix}.${String(property)}` : String(property);
+      // Array positions change when residents move or cohorts merge. Keep identity in the graph.
+      const segment = /^populationGroups\.\d+$/.test(prefix) && /^\d+$/.test(String(property))
+        && result && typeof result === 'object' && 'id' in result ? `g${result.id}` : String(property);
+      const path = prefix ? `${prefix}.${segment}` : segment;
 
       if (result !== null && typeof result === 'object') {
         return trackedObject(result as object, path, reads);
@@ -108,12 +116,11 @@ function trackedObject<T extends object>(
   }) as T;
 }
 
-function readSet(game: Game, phase: PhaseTrace, rule: Rule): ReadSet {
+function readSet(game: Game, phase: PhaseTrace, rule: Rule,
+  model = structuredClone(phase.before), cache = structuredClone(buildStepCache(game.model))): ReadSet {
   const modelReads = new Set<string>();
   const cacheReads = new Set<string>();
   const eventReads = new Set<string>();
-  const model = structuredClone(phase.before);
-  const cache = structuredClone(buildStepCache(game.model));
   const trackedModel = trackedObject(model, '', modelReads);
   const trackedCache = trackedObject(cache, '', cacheReads);
   const trackedEvents = trackedObject({ ...game.lastEvents }, '', eventReads);
@@ -140,7 +147,8 @@ function accountPath(account: Account, resource: string): string | undefined {
 function effectOutputKeys(effect: Effect): string[] {
   switch (effect.kind) {
     case 'delta': return [`delta.${effect.field}`];
-    case 'transfer': return [`transfer.${effect.resource}`];
+    case 'transfer': return [outputKeyForEffect(effect)];
+    case 'water-transfer': return [outputKeyForEffect(effect)];
     case 'repayDebt': return ['repayDebt.amount'];
     case 'trade': return [
       `trade.${effect.resource}.amount`,
@@ -152,21 +160,40 @@ function effectOutputKeys(effect: Effect): string[] {
     ];
     case 'event': return [`event.${effect.key}`];
     case 'population-transfer': return ['population.transfer'];
-    case 'population-transition': return ['population.transition'];
-    case 'population-state': return ['population.state'];
+    case 'population-transition': return Object.keys(effect.transition).map(field => `population.transition.${field}`);
+    case 'population-state': return [...Object.keys(effect.change).map(field => `population.state.${field}`),
+      ...(effect.grainDelivery ? ['grain.delivered'] : [])];
     case 'population-delta': return [`population.${effect.cause}`];
   }
 }
 
-function pathsWrittenByEffect(effect: Effect): { source: 'model' | 'lastEvents'; path: string }[] {
+const groupLocations = new WeakMap<Model, Map<number, number>>();
+function locationOfGroup(model: Model, group: number): number | undefined {
+  let locations = groupLocations.get(model);
+  if (!locations) {
+    locations = new Map<number, number>();
+    model.populationGroups.forEach((groups, cell) => { for (const resident of groups) locations!.set(resident.id, cell); });
+    groupLocations.set(model, locations);
+  }
+  return locations.get(group);
+}
+
+function pathsWrittenByEffect(effect: Effect, outputKey: string, recipients: readonly number[] | undefined, after: Model, moveIndex?: number): { source: 'model' | 'lastEvents'; path: string }[] {
   switch (effect.kind) {
     case 'delta':
       return [{ source: 'model', path: `cells.${effect.cell}.${effect.field}` }];
+    case 'water-transfer': {
+      const fields = effect.from === 'precipitationMm' ? [effect.to] : [effect.from, effect.to];
+      return fields.map(field => ({ source: 'model', path: `cells.${effect.cell}.${field}` }));
+    }
     case 'transfer': {
       const paths = [
         accountPath(effect.from, effect.resource),
         accountPath(effect.to, effect.resource),
       ].filter((path): path is string => Boolean(path));
+      if (effect.resource === 'cash' && effect.domesticMove !== undefined) paths.push(`domesticMoves.${effect.domesticMove}.cashPaid`);
+      if (effect.resource === 'cash' && effect.service) paths.push(`cells.${effect.to}.patrolHours`);
+      if (effect.resource === 'cash' && effect.tax) paths.push(`cells.${effect.from}.${effect.tax}TaxCollected`);
       return paths.map(path => ({ source: 'model' as const, path }));
     }
     case 'trade': {
@@ -185,27 +212,59 @@ function pathsWrittenByEffect(effect: Effect): { source: 'model' | 'lastEvents';
       return ['treasury', 'externalCash', 'debt'].map(path => ({ source: 'model' as const, path }));
     case 'budget':
       return [
-        { source: 'model', path: 'debt' },
-        ...Object.keys(effect.value).map(path => ({
+        ...(effect.debtDelta !== 0 && (!outputKey || outputKey === 'budget.debtDelta') ? [{ source: 'model' as const, path: 'debt' }] : []),
+        ...Object.keys(effect.value).filter(field => !outputKey || outputKey === `budget.${field}`).map(path => ({
           source: 'model' as const,
           path: `budget.${path}`,
         })),
       ];
     case 'event':
       return [{ source: 'lastEvents', path: effect.key }];
-    case 'population-transfer':
-      return [effect.from, effect.to].flatMap(cell => [
+    case 'population-transfer': {
+      const paths = [effect.from, effect.to].flatMap(cell => [
         { source: 'model' as const, path: `cells.${cell}.population` },
         { source: 'model' as const, path: `populationGroups.${cell}` },
       ]);
+      if (moveIndex !== undefined) {
+        for (const field of ['from', 'to', 'group', 'count', 'cashPerPerson', 'cashPaid']) {
+          paths.push({ source: 'model', path: `domesticMoves.${moveIndex}.${field}` });
+        }
+      }
+      return paths;
+    }
     case 'population-transition':
-    case 'population-state':
-    case 'population-delta':
-      return [{ source: 'model', path: `populationGroups.${effect.cell}` }];
+    case 'population-state': {
+      const fields = effect.kind === 'population-state' ? Object.keys(effect.change) : Object.keys(effect.transition);
+      const paths = fields.filter(field => !outputKey || outputKey.endsWith(`.${field}`)).flatMap(field => {
+        const part = populationStateFieldSpec(field)?.storage === 'attitudes' ? `attitudes.${field}` : field;
+        return (recipients ?? [effect.group]).flatMap(group => {
+          const cell = locationOfGroup(after, group);
+          return cell === undefined ? [] : [{ source: 'model' as const, path: `populationGroups.${cell}.g${group}.${part}` }];
+        });
+      });
+      if (effect.kind === 'population-state' && effect.grainDelivery && (!outputKey || outputKey === 'grain.delivered')) {
+        const { from, to } = effect.grainDelivery;
+        paths.push({ source: 'model', path: `grainRoutes.${grainRouteKey(from, to)}.carriedKg` },
+          { source: 'model', path: `cells.${from}.foodTraded` }, { source: 'model', path: `cells.${to}.foodTraded` });
+      }
+      return paths;
+    }
+    case 'population-delta': {
+      const paths = [`populationGroups.${effect.cell}`, `cells.${effect.cell}.population`];
+      if (effect.cause === 'emigration') paths.push('diaspora', 'departures');
+      return paths.map(path => ({ source: 'model', path }));
+    }
   }
 }
 
 function pathLabel(path: string, model: Model): string {
+  const pathFreight = /^grainRoutes\.(\d+):(\d+)\.(\w+)$/.exec(path);
+  if (pathFreight) return `Track ${pathFreight[1]} ↔ ${pathFreight[2]} · ${words(pathFreight[3])}`;
+  const move = /^domesticMoves\.(\d+)\.(\w+)$/.exec(path);
+  if (move) {
+    const receipt = model.domesticMoves[Number(move[1])];
+    if (receipt) return `Group #${receipt.group} · mapxel ${receipt.from} → ${receipt.to} · ${words(move[2])}`;
+  }
   const cellMatch = /^cells\.(\d+)\.([^.]+)$/.exec(path);
   if (cellMatch) {
     const cell = model.cells[Number(cellMatch[1])];
@@ -222,16 +281,19 @@ function pathLabel(path: string, model: Model): string {
 }
 
 function writtenPaths(
-  effects: readonly Effect[],
+  trace: RuleTrace,
   outputKey: string,
-  model: Model,
+  phase: PhaseTrace,
+  cell?: number,
 ): InfluencePath[] {
   const seen = new Set<string>();
   const result: InfluencePath[] = [];
 
-  for (const effect of effects) {
+  for (const [index, effect] of trace.effects.entries()) {
+    if (cell !== undefined && !effectTouchesTile(effect, cell)) continue;
+    if ('amount' in effect && trace.allocated[index] === 0) continue;
     if (outputKey && !effectOutputKeys(effect).includes(outputKey)) continue;
-    for (const write of pathsWrittenByEffect(effect)) {
+    for (const write of pathsWrittenByEffect(effect, outputKey, trace.recipients.get(index), phase.after, trace.domesticMoves.get(index))) {
       const key = `${write.source}:${write.path}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -239,38 +301,25 @@ function writtenPaths(
         ...write,
         label: write.source === 'lastEvents'
           ? `Last Event · ${words(write.path)}`
-          : pathLabel(write.path, model),
+          : pathLabel(write.path, phase.after),
       });
     }
   }
   return result;
 }
 
-function pathMatches(write: string, read: string): boolean {
-  return read === write || read.startsWith(`${write}.`);
-}
-
 function cacheDependency(path: string): { cell: number; fields: readonly string[] } | undefined {
   const match = /^peopleByCell\.(\d+)\.([^.]+)(?:\.([^.]+))?$/.exec(path);
   if (!match) return undefined;
   const summary = match[2];
-  const fields = summary === 'occupationShares'
-    ? ['count', 'lifeStage', 'employed', 'occupation']
-    : CACHE_DEPENDENCIES[summary];
+  const fields = CACHE_DEPENDENCIES[summary];
   return fields ? { cell: Number(match[1]), fields } : undefined;
 }
 
 function populationWrite(path: string): { cell: number; field?: string } | undefined {
-  const match = /^populationGroups\.(\d+)(?:\.\d+\.(?:attitudes\.)?([^.]+))?$/.exec(path);
+  const match = /^populationGroups\.(\d+)(?:\.g\d+\.(?:attitudes\.)?([^.]+))?$/.exec(path);
   if (!match) return undefined;
   return { cell: Number(match[1]), field: match[2] };
-}
-
-function populationWriteFeedsCache(writePath: string, cachePath: string): boolean {
-  const write = populationWrite(writePath);
-  const cache = cacheDependency(cachePath);
-  if (!write || !cache || write.cell !== cache.cell) return false;
-  return write.field === undefined || cache.fields.includes(write.field);
 }
 
 function matchingPaths(
@@ -278,24 +327,29 @@ function matchingPaths(
   reads: ReadSet,
   includeCacheDependencies: boolean,
 ): InfluencePath[] {
+  const containers = new Set<string>();
+  for (const path of reads.model) {
+    if (path.startsWith('populationGroups.')) containers.add(path.split('.', 2).join('.'));
+    if (path.startsWith('departures.')) containers.add('departures');
+  }
+  const derivedFields = new Set<string>();
+  if (includeCacheDependencies) {
+    for (const path of reads.cache) {
+      const dep = cacheDependency(path);
+      if (!dep) continue;
+      derivedFields.add(String(dep.cell));
+      for (const field of dep.fields) derivedFields.add(`${dep.cell}:${field}`);
+    }
+  }
   return writes.filter(write => {
-    if (write.source === 'lastEvents') {
-      for (const read of reads.lastEvents) {
-        if (pathMatches(write.path, read)) return true;
-      }
-      return false;
-    }
-
+    if (write.source === 'lastEvents') return reads.lastEvents.has(write.path);
     if (write.source !== 'model') return false;
-    for (const read of reads.model) {
-      if (pathMatches(write.path, read)) return true;
+    if (reads.model.has(write.path) || containers.has(write.path)) return true;
+    if (includeCacheDependencies && write.path.startsWith('grainRoutes.') && write.path.endsWith('.carriedKg')) {
+      return reads.model.has(write.path.replace(/\.carriedKg$/, '.recentFreightKg'));
     }
-    if (includeCacheDependencies) {
-      for (const read of reads.cache) {
-        if (populationWriteFeedsCache(write.path, read)) return true;
-      }
-    }
-    return false;
+    const group = includeCacheDependencies && populationWrite(write.path);
+    return Boolean(group && derivedFields.has(group.field ? `${group.cell}:${group.field}` : String(group.cell)));
   });
 }
 
@@ -310,17 +364,19 @@ function collectConsumers(
 ): RuleConsumer[] {
   const consumers: RuleConsumer[] = [];
   const includeCacheDependencies = month !== 'this month';
+  const cache = structuredClone(buildStepCache(game.model));
 
   phases.forEach(phase => {
     const index = PHASES.indexOf(phase.phase);
     if (month === 'this month' && index <= afterPhaseIndex) return;
+    const model = structuredClone(phase.before);
 
     for (const trace of phase.rules) {
-      const rule = defaultRules.find(candidate => candidate.id === trace.id);
+      const rule = rulesFor(game.model).find(candidate => candidate.id === trace.id);
       if (!rule) continue;
       const matched = matchingPaths(
         writes,
-        readSet(game, phase, rule),
+        readSet(game, phase, rule, model, cache),
         includeCacheDependencies,
       );
       if (!matched.length) continue;
@@ -342,6 +398,7 @@ function collectConsumers(
 }
 
 function inputGroupMatchesPath(inputKey: string, path: string): boolean {
+  if (inputKey.startsWith('domesticMove.')) return /^domesticMoves\.\d+\.\w+$/.test(path) && path.endsWith(inputKey.slice('domesticMove'.length));
   if (inputKey.startsWith('cell.')) {
     const field = inputKey.slice('cell.'.length);
     return new RegExp(`^cells\\.\\d+\\.${field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`).test(path);
@@ -354,7 +411,7 @@ function inputGroupMatchesPath(inputKey: string, path: string): boolean {
   }
   if (inputKey.startsWith('population.')) {
     const field = inputKey.slice('population.'.length).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`^populationGroups\\.\\d+\\.\\d+\\.(?:${field}|attitudes\\.${field})$`).test(path);
+    return new RegExp(`^populationGroups\\.\\d+\\.g\\d+\\.(?:${field}|attitudes\\.${field})$`).test(path);
   }
   if (inputKey.startsWith('policy.')) return path === inputKey;
   if (inputKey.startsWith('budget.')) return path === inputKey;
@@ -370,7 +427,7 @@ function inputReadPaths(
   ruleId: string,
   inputKey: string,
 ): InfluencePath[] {
-  const rule = defaultRules.find(candidate => candidate.id === ruleId);
+  const rule = rulesFor(game.model).find(candidate => candidate.id === ruleId);
   if (!rule) return [];
   const reads = readSet(game, phase, rule);
   const paths: InfluencePath[] = [];
@@ -390,52 +447,23 @@ function inputReadPaths(
   return paths;
 }
 
-function ruleWrittenPaths(trace: PhaseTrace['rules'][number], model: Model): InfluencePath[] {
-  const result: InfluencePath[] = [];
-  const seen = new Set<string>();
-  const add = (path: string) => {
-    const key = `model:${path}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    result.push({ source: 'model', path, label: pathLabel(path, model) });
-  };
-
-  for (const effect of trace.effects) {
-    if (effect.kind === 'population-state' || effect.kind === 'population-transition') {
-      const index = model.populationGroups[effect.cell].findIndex(group => group.id === effect.group);
-      if (index < 0) continue;
-      if (effect.kind === 'population-state') {
-        for (const field of Object.keys(effect.change)) {
-          const spec = populationStateFieldSpec(field);
-          if (!spec) continue;
-          add(spec.storage === 'attitudes'
-            ? `populationGroups.${effect.cell}.${index}.attitudes.${field}`
-            : `populationGroups.${effect.cell}.${index}.${field}`);
-        }
-      } else {
-        for (const field of Object.keys(effect.transition)) {
-          add(`populationGroups.${effect.cell}.${index}.${field}`);
-        }
-      }
-      continue;
-    }
-
-    for (const write of writtenPaths([effect], '', model)) {
-      const key = `${write.source}:${write.path}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      result.push(write);
-    }
+function matchingReads(writes: readonly InfluencePath[], reads: readonly InfluencePath[]): InfluencePath[] {
+  const keys = new Set(writes.map(write => `${write.source}:${write.path}`));
+  const populationFields = new Set<string>();
+  for (const write of writes) {
+    const group = populationWrite(write.path);
+    if (group) populationFields.add(`${group.cell}:${group.field ?? '*'}`);
   }
-
-  return result;
-}
-
-function producerMatch(write: InfluencePath, read: InfluencePath): boolean {
-  if (read.source === 'cache') {
-    return write.source === 'model' && populationWriteFeedsCache(write.path, read.path);
-  }
-  return write.source === read.source && pathMatches(write.path, read.path);
+  return reads.filter(read => {
+    if (keys.has(`${read.source}:${read.path}`)) return true;
+    if (read.source === 'cache') {
+      const dep = cacheDependency(read.path);
+      return Boolean(dep && (populationFields.has(`${dep.cell}:*`) || dep.fields.some(field => populationFields.has(`${dep.cell}:${field}`))));
+    }
+    const group = populationWrite(read.path);
+    return Boolean(group && populationFields.has(`${group.cell}:*`))
+      || (read.path.startsWith('departures.') && keys.has('model:departures'));
+  });
 }
 
 function collectProducers(
@@ -449,12 +477,12 @@ function collectProducers(
     const phaseIndex = PHASES.indexOf(phase.phase);
 
     for (const trace of phase.rules) {
-      const writes = ruleWrittenPaths(trace, phase.before);
-      const matched = reads.filter(read => writes.some(write => producerMatch(write, read)));
+      const writes = writtenPaths(trace, '', phase);
+      const matched = matchingReads(writes, reads).filter(read => phaseIndex < rulePhaseIndex || !read.path.startsWith('domesticMoves.'));
       if (!matched.length) continue;
       const cacheDerived = matched.some(read => read.source === 'cache');
       const month: RuleProducer['month'] = cacheDerived || phaseIndex >= rulePhaseIndex
-        ? 'previous month'
+        ? 'earlier cycle candidate'
         : 'this month';
 
       producers.push({
@@ -469,7 +497,7 @@ function collectProducers(
   }
 
   return producers.sort((left, right) => (
-    Number(left.month === 'previous month') - Number(right.month === 'previous month')
+    Number(left.month === 'earlier cycle candidate') - Number(right.month === 'earlier cycle candidate')
       || right.strength - left.strength
       || left.ruleId.localeCompare(right.ruleId)
   ));
@@ -480,14 +508,17 @@ export function analyzeRuleInfluence(
   phase: PhaseTrace,
   ruleId: string,
   outputKey: string,
+  recorded?: StepTrace,
+  horizon = 1,
+  cell?: number,
 ): RuleInfluence {
   const ruleTrace = phase.rules.find(candidate => candidate.id === ruleId);
   if (!ruleTrace) return { outputKey, writtenPaths: [], consumers: [] };
 
-  const writes = writtenPaths(ruleTrace.effects, outputKey, phase.before);
+  const writes = writtenPaths(ruleTrace, outputKey, phase, cell);
   if (!writes.length) return { outputKey, writtenPaths: [], consumers: [] };
 
-  const baseline = traceStep(game);
+  const baseline = recorded ?? traceStep(game);
   const phaseIndex = PHASES.indexOf(phase.phase);
   const consumers = collectConsumers(
     game,
@@ -499,11 +530,11 @@ export function analyzeRuleInfluence(
   );
 
   let future = baseline.result;
+  const persistentWrites = writes.filter(write => !write.path.startsWith('domesticMoves.') && write.path !== 'departures');
   const seenFutureRules = new Set<string>();
-  const horizon = ruleId === 'population.migration' ? 3 : 1;
-  for (let ahead = 1; ahead <= horizon && !future.ended; ahead += 1) {
+  for (let ahead = 1; ahead <= horizon && !future.ended && persistentWrites.length; ahead += 1) {
     const next = traceStep(future);
-    const found = collectConsumers(future, next.phases, writes, ruleId,
+    const found = collectConsumers(future, next.phases, persistentWrites, ruleId,
       ahead === 1 ? 'next month' : 'later month', -1, ahead);
     for (const consumer of found) {
       if (seenFutureRules.has(consumer.ruleId)) continue;
@@ -525,11 +556,14 @@ export function analyzeRuleInputInfluence(
   phase: PhaseTrace,
   ruleId: string,
   inputKey: string,
+  recorded?: StepTrace,
+  responsivePaths?: ReadonlySet<string>,
 ): RuleInputInfluence {
-  const reads = inputReadPaths(game, phase, ruleId, inputKey);
+  const reads = inputReadPaths(game, phase, ruleId, inputKey)
+    .filter(read => !responsivePaths || responsivePaths.has(`${read.source}:${read.path}`));
   if (!reads.length) return { inputKey, readPaths: [], producers: [] };
 
-  const baseline = traceStep(game);
+  const baseline = recorded ?? traceStep(game);
   const phaseIndex = PHASES.indexOf(phase.phase);
   return {
     inputKey,

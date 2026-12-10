@@ -48,6 +48,8 @@ test('local industrial policy reallocates actual workers rather than directly re
 test('free movement changes a town population path without being the source of its new jobs', () => {
   const seed = 'alder-42', id = 113;
   const start = createGame(seed, 12, 12, 48);
+  // Isolate internal moves around the new factory. The national border has its own matched market experiments.
+  start.model.foreignMarket.monthlyOfferChance = 0;
   const treatment = factory(start, id);
   const developed = run(treatment);
   const immobile = run(treatment, false);

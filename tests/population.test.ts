@@ -6,12 +6,13 @@ import { populationAgingRule, populationLifeStageRule } from '../src/sim/populat
 import { ARCHETYPE_COUNT, archetypeAt, generateArchetypes } from '../src/sim/population/archetypes';
 import { populationDemographicsRule } from '../src/sim/population/demographics';
 import { mergePopulation } from '../src/sim/population/merge';
-import { populationExperienceRule } from '../src/sim/population/experience';
+import { environmentalAttitudeRule, populationExperienceRules, safetyWellbeingRule, wellbeingNeedRules } from '../src/sim/population/experience';
+import { householdSavingRule } from '../src/sim/population/household-budget';
 import { entryOccupationRule, retrainingRule } from '../src/sim/population/retraining';
 import { approvalOf, childrenShareOf, educationOf, employmentOf, populationOf, seniorShareOf, wellbeingOf } from '../src/sim/population/selectors';
 import { deserialize, serialize } from '../src/sim/save';
 import { enact } from '../src/sim/policy';
-import { defaultRules, migrationRule } from '../src/sim/rules';
+import { defaultRules, migrationRule, populationEmploymentRule } from '../src/sim/rules';
 import type { Effect, Game, PopulationGroup } from '../src/sim/types';
 import { people } from '../src/sim/units';
 import { createGame } from '../src/sim/world';
@@ -42,6 +43,31 @@ test('archetypes are globally deterministic baselines and local groups preserve 
   assert.ok(Math.abs(educationOf(g.model, cell.id) - cell.education) < 0.1);
   const groups = g.model.populationGroups[cell.id];
   assert.ok(groups.some(a => groups.some(b => a.archetype === b.archetype && a.employed !== b.employed)));
+});
+
+test("crime pressure removes its share of residents' safety-need contribution", () => {
+  const g = game();
+  const cell = land(g)[0];
+  const group = g.model.populationGroups[cell.id][0];
+  const archetype = archetypeAt(g.model.seed, group.archetype, g.model.archetypeModelVersion);
+  const totalNeedWeight = Object.values(archetype.needs).reduce((sum, weight) => sum + weight, 0);
+
+  const wellbeingChangeAt = (crimePenaltyShare: number) => {
+    const scenario = structuredClone(g);
+    scenario.model.cells[cell.id].crime = crimePenaltyShare;
+    const effects = safetyWellbeingRule.run({ model: deepFreeze(scenario.model),
+      random: () => 0, lastEvents: {} });
+    const effect = effects.find(candidate => candidate.kind === 'population-state' && candidate.group === group.id);
+    assert.ok(effect && effect.kind === 'population-state');
+    return effect.change.wellbeing!;
+  };
+
+  const noPenalty = wellbeingChangeAt(0);
+  const penaltyShare = 0.57;
+  const withPenalty = wellbeingChangeAt(penaltyShare);
+  const expectedLoss = 0.1 * penaltyShare * archetype.needs.safety / totalNeedWeight;
+  assert.ok(Math.abs((noPenalty - withPenalty) - expectedLoss) < 1e-10,
+    'A 0.57 crime value must remove 57% of the safety term, weighted by this resident archetype’s safety need');
 });
 
 test('partial transitions split a group while whole-group transitions preserve its ID', () => {
@@ -168,13 +194,12 @@ test('age progression is people-to-people; first occupation choice waits for ada
   adult.age = 65 - 1 / 12;
   const before = total(g);
 
-  const experience = populationExperienceRule.run({ model: deepFreeze(structuredClone(g.model)),
-    random: () => 0, lastEvents: {} });
-  const childExperience = experience.find(effect => effect.kind === 'population-state' && effect.group === child.id);
-  assert.ok(childExperience && childExperience.kind === 'population-state');
-  assert.equal(childExperience.change.age, undefined);
+  const context = { model: deepFreeze(structuredClone(g.model)), random: () => 0, lastEvents: {} };
+  const experience = populationExperienceRules.flatMap(rule => rule.run(context));
+  assert.ok(experience.some(effect => effect.kind === 'population-state' && effect.group === child.id));
+  assert.ok(experience.every(effect => effect.kind !== 'population-state' || effect.change.age === undefined));
 
-  const staged = step(g, [populationExperienceRule, populationAgingRule, populationLifeStageRule]);
+  const staged = step(g, [...populationExperienceRules, populationAgingRule, populationLifeStageRule]);
   const grown = staged.model.populationGroups[cell.id].find(group => group.id === child.id)!;
   const retired = staged.model.populationGroups[cell.id].find(group => group.id === adult.id)!;
   assert.ok(Math.abs(grown.age - 18) < 1e-9);
@@ -189,7 +214,7 @@ test('age progression is people-to-people; first occupation choice waits for ada
   assertModel(staged.model);
 
   const adapted = step(g, [
-    populationExperienceRule,
+    ...populationExperienceRules,
     populationAgingRule,
     populationLifeStageRule,
     entryOccupationRule,
@@ -250,7 +275,7 @@ test('legacy version-three saves gain deterministic groups and current saves rej
   const text = JSON.stringify(legacy);
   const a = deserialize(text);
   const b = deserialize(text);
-  assert.equal(a.version, 4);
+  assert.equal(a.version, 6);
   assert.deepEqual(a.model.populationGroups, b.model.populationGroups);
   assertModel(a.model);
 
@@ -267,17 +292,16 @@ test('the same archetype has different lived outcomes after employment loss', ()
     && group.lifeStage === 'adult' && !group.employed)!;
   employed.wealth = 40;
   unemployed.wealth = 2;
-  const first = populationExperienceRule.run({ model: deepFreeze(structuredClone(g.model)),
-    random: () => 0, lastEvents: {} });
-  const employedEffect = first.find(effect => effect.kind === 'population-state' && effect.group === employed.id)!;
-  const unemployedEffect = first.find(effect => effect.kind === 'population-state' && effect.group === unemployed.id)!;
-  assert.equal(employedEffect.kind, 'population-state');
-  assert.equal(unemployedEffect.kind, 'population-state');
-  assert.ok(employedEffect.change.wellbeing! > unemployedEffect.change.wellbeing!);
-  assert.ok(unemployedEffect.change.wealth! < 0);
+  const first = step(g, wellbeingNeedRules);
+  const wellbeingChange = (person: PopulationGroup) => first.model.populationGroups[cell.id]
+    .find(group => group.id === person.id)!.wellbeing - person.wellbeing;
+  assert.ok(wellbeingChange(employed) > wellbeingChange(unemployed));
+  const saving = householdSavingRule.run({ model: g.model, random: () => 0, lastEvents: {} })
+    .find(effect => effect.kind === 'population-state' && effect.group === unemployed.id);
+  assert.ok(saving?.kind === 'population-state' && saving.change.wealth! < 0);
   const before = unemployed.wealth;
   let later = g;
-  for (let month = 0; month < 6; month += 1) later = step(later, [populationExperienceRule]);
+  for (let month = 0; month < 6; month += 1) later = step(later, [...wellbeingNeedRules, householdSavingRule]);
   const affected = later.model.populationGroups[cell.id].find(group => group.id === unemployed.id)!;
   assert.ok(affected.wealth < before);
   assertModel(later.model);
@@ -293,13 +317,9 @@ test('different archetypes interpret identical local circumstances differently',
   const archetype = b.archetype;
   const count = b.count;
   Object.assign(b, structuredClone(a), { id, archetype, count });
-  const effects = populationExperienceRule.run({ model: deepFreeze(structuredClone(g.model)),
-    random: () => 0, lastEvents: {} });
-  const aChange = effects.find(effect => effect.kind === 'population-state' && effect.group === a.id);
-  const bChange = effects.find(effect => effect.kind === 'population-state' && effect.group === b.id);
-  assert.ok(aChange && aChange.kind === 'population-state');
-  assert.ok(bChange && bChange.kind === 'population-state');
-  assert.ok(Math.abs(aChange.change.wellbeing! - bChange.change.wellbeing!) > 1e-6);
+  const next = step(g, wellbeingNeedRules).model.populationGroups[cell.id];
+  const aAfter = next.find(group => group.id === a.id)!, bAfter = next.find(group => group.id === b.id)!;
+  assert.ok(Math.abs(aAfter.wellbeing - bAfter.wellbeing) > 1e-6);
 });
 
 test('an unaffordable wage floor creates divergent employment histories without changing archetypes', () => {
@@ -314,6 +334,32 @@ test('an unaffordable wage floor creates divergent employment histories without 
   assert.ok(groups.length < 80);
   assert.ok(g.causes.some(cause => cause.observations.some(observation => observation.group !== undefined)));
   assertModel(g.model);
+});
+
+test('hiring and layoffs resolve numerical ties by stable identity and preserve meaningful education differences', () => {
+  const game = createGame('long-run', 12, 12);
+  const cell = land(game)[0];
+  const [agriculture, services] = game.model.populationGroups[cell.id].filter(group => group.lifeStage === 'adult');
+  Object.assign(agriculture, { archetype: 144, count: 100, occupation: 'agriculture', education: 0.6183776116801882 });
+  Object.assign(services, { archetype: 144, count: 100, occupation: 'services' });
+  assert.ok(agriculture.id < services.id);
+  game.model.populationGroups[cell.id] = [services, agriculture];
+  game.model.policy.minimumWage = 0;
+  const firstInLine = (layoffs: boolean, difference: number) => {
+    agriculture.employed = services.employed = layoffs;
+    services.education = agriculture.education + difference;
+    const first = populationEmploymentRule.run({ model: game.model, lastEvents: {}, random: () => 0 })
+      .find(effect => effect.kind === 'population-transition' && effect.cell === cell.id);
+    assert.ok(first?.kind === 'population-transition');
+    return first.group;
+  };
+  for (const layoffs of [true, false]) {
+    const sign = layoffs ? -1 : 1;
+    assert.equal(firstInLine(layoffs, 0), agriculture.id);
+    assert.equal(firstInLine(layoffs, sign * Number.EPSILON / 2), agriculture.id);
+    assert.equal(firstInLine(layoffs, sign * Number.EPSILON * 8), agriculture.id);
+    assert.equal(firstInLine(layoffs, sign * 0.001), services.id);
+  }
 });
 
 test('migration carries an actual archetype group between mapxels', () => {
@@ -371,7 +417,7 @@ test('local pollution slowly changes group attitudes without changing archetype 
   b.archetype = a.archetype;
   b.attitudes.environmentalism = a.attitudes.environmentalism;
   const baseline = archetypeAt(g.model.seed, a.archetype).values.environmentalism;
-  for (let month = 0; month < 12; month += 1) g = step(g, [populationExperienceRule]);
+  for (let month = 0; month < 12; month += 1) g = step(g, [environmentalAttitudeRule]);
   const cleanGroup = g.model.populationGroups[clean.id].find(group => group.id === a.id)!;
   const pollutedGroup = g.model.populationGroups[polluted.id].find(group => group.id === b.id)!;
   assert.equal(cleanGroup.archetype, pollutedGroup.archetype);

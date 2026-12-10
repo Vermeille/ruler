@@ -1,43 +1,26 @@
+import { t } from '../i18n';
 import { clamp } from '../sim/math';
-import type { Game, Mapxel } from '../sim/types';
-import { deriveMapActivity, type ActivityTone } from './map-activity';
-import {
-  ALL_LAYERS,
-  LAYERS,
-  isHeatmapLayer,
-  type HeatmapLayer,
-  type Layer,
-} from './map-layers';
-import { drawTerrainIdentity, onTerrainAtlasReady, terrainIdentity } from './map-terrain';
+import type { Game, Mapxel, Model } from '../sim/types';
+import { deriveMapActivity, formatGrainMass, formatMapEvent, type FoodFlow } from './map-activity';
+import { formatDecimal, formatNumber, formatPercent } from './format';
+import { ALL_LAYERS, isHeatmapLayer, type HeatmapLayer, type Layer } from './map-layers';
+import { terrainIdentity } from './map-terrain';
+import { diamond, fitCountry, project, tileAt, type AtlasView, type Point } from './isometric';
+import { onLandscapeReady } from './landscape-art';
+import { paintCountry, surveyLandscape, type Landscape } from './landscape';
+import { cropWaterAvailability } from '../sim/rules/weather';
 
 export { ALL_LAYERS, LAYERS, type Layer } from './map-layers';
-
-export const SECTOR_COLORS = { agriculture: '#b6c785', manufacturing: '#b2a391', services: '#78a9a3', sports: '#cc9b75' };
-const terrainColors = { water: '#e7efed', plain: '#cbd7ad', forest: '#91b296', hill: '#b6b7a0', city: '#748e7d' };
-const darkTerrainColors = { water: '#172a30', plain: '#53634b', forest: '#355b49', hill: '#625f4d', city: '#40574c' };
+export const SECTOR_COLORS = { agriculture: '#b3c571', manufacturing: '#c88a5e', services: '#64a2b0', sports: '#ae83ae' };
 const sectors = ['agriculture', 'manufacturing', 'services', 'sports'] as const;
-const mix = (a: number[], b: number[], t: number) => `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * clamp(t))).join(',')})`;
+const dominantSector = (c: Mapxel) => sectors.reduce((a, b) => c[a] > c[b] ? a : b);
 
-function dominantSector(c: Mapxel): typeof sectors[number] {
-  return sectors.reduce((a, b) => c[a] > c[b] ? a : b);
-}
-
-function terrainColor(c: Mapxel, dark: boolean): string {
-  return (dark ? darkTerrainColors : terrainColors)[c.biome];
-}
-
-function heatmapColor(c: Mapxel, layer: HeatmapLayer, dark: boolean): string {
+function layerColor(c: Mapxel, layer: HeatmapLayer): string {
   if (layer === 'industry') return SECTOR_COLORS[dominantSector(c)];
-  const value = layer === 'wealth' ? c.cash / c.population / 70 : layer === 'population' ? c.population / 850 : c[layer];
-  return layer === 'crime' || layer === 'pollution'
-    ? mix(dark ? [52, 78, 59] : [205, 221, 194], dark ? [194, 87, 72] : [173, 79, 65], value)
-    : mix(dark ? [96, 78, 61] : [223, 188, 143], dark ? [49, 151, 116] : [47, 115, 93], value);
-}
-
-function toneColor(tone: ActivityTone, dark: boolean): string {
-  if (tone === 'bad') return dark ? '#e69a7b' : '#a64f42';
-  if (tone === 'good') return dark ? '#9ed69f' : '#477d4c';
-  return dark ? '#d5c992' : '#6a7650';
+  if (layer === 'soilWaterMm') return `hsl(${34 + 172 * clamp(c.soilWaterMm / 125)}, 67%, 48%)`;
+  const value = layer === 'wealth' ? c.cash / Math.max(1, c.population) / 70 : layer === 'population' ? c.population / 850 : c[layer];
+  const highIsBad = layer === 'crime' || layer === 'pollution';
+  return `hsl(${highIsBad ? 123 - 120 * clamp(value) : 14 + 134 * clamp(value)}, 64%, 49%)`;
 }
 
 export interface MapOptions {
@@ -46,187 +29,121 @@ export interface MapOptions {
   layers: Layer[];
   zoom: number;
   roads: boolean;
-  running: boolean;
+  pan: Point;
+  transition?: { previous: Game; startedAt: number; durationMs: number };
+  highlightedCell?: number;
+  onZoom: (value: number) => void;
+  onResetCamera: () => void;
   onSelect: (ids: number[], additive: boolean) => void;
 }
 
-export function attachMap(canvas: HTMLCanvasElement, options: MapOptions): () => void {
+interface ProjectedFlow {
+  flow: FoodFlow;
+  start: Point;
+  step: Point;
+  length: number;
+}
+
+interface MapDrag {
+  pointer: number;
+  start: Point;
+  last: Point;
+  box: boolean;
+  moved: boolean;
+}
+
+// Settled months can reattach the renderer while the canvas still owns the pointer.
+const activeDrags = new WeakMap<HTMLCanvasElement, MapDrag>();
+const panKeys: Record<string, [number, number]> = {
+  arrowright: [-1, 0], d: [-1, 0], arrowleft: [1, 0], a: [1, 0],
+  arrowup: [0, 1], w: [0, 1], arrowdown: [0, -1], s: [0, -1],
+};
+
+export function attachMap(canvas: HTMLCanvasElement, { transition, ...options }: MapOptions): () => void {
   const ctx = canvas.getContext('2d')!, m = options.game.model;
-  const visibleLayers = new Set<Layer>(options.layers);
+  const visibleLayers = new Set(options.layers);
+  const overview = options.layers.length === ALL_LAYERS.length;
+  const scene = surveyLandscape(options.game);
   const activity = deriveMapActivity(options.game, visibleLayers);
-  const heatmapLayers = options.layers.filter(isHeatmapLayer);
-  const focusedHeatmap = heatmapLayers.length === 1 ? heatmapLayers[0] : undefined;
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const activityStartedAt = performance.now();
-  const animatedActivity = activity.foodFlows.length > 0 || activity.markers.length > 0;
-  let animationFrame = 0;
-  let lastAnimationFrame = 0;
-  let cellSize = 1, ox = 0, oy = 0, start: { x: number; y: number } | undefined, hover: Mapxel | undefined;
-  let pointer: { x: number; y: number } | undefined;
-  const tooltip = document.getElementById('map-tooltip')!;
-  const coords = (e: PointerEvent) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
-  const at = ({ x, y }: { x: number; y: number }) => { const cx = Math.floor((x - ox) / cellSize), cy = Math.floor((y - oy) / cellSize); return cx >= 0 && cy >= 0 && cx < m.width && cy < m.height ? m.cells[cy * m.width + cx] : undefined; };
-  const center = (c: Mapxel) => ({ x: ox + (c.x + .5) * cellSize, y: oy + (c.y + .5) * cellSize });
-
-  function drawSummaryLayers(c: Mapxel, x: number, y: number, dark: boolean): void {
-    if (visibleLayers.has('pollution') && c.pollution > .08) {
-      ctx.fillStyle = dark
-        ? `rgba(143,132,108,${c.pollution * .13})`
-        : `rgba(98,104,82,${c.pollution * .11})`;
-      ctx.fillRect(x, y, cellSize, cellSize);
-    }
-
-    if (visibleLayers.has('population')) {
-      const density = clamp(c.population / 850);
-      const radius = .7 + Math.sqrt(density) * Math.min(3.2, cellSize * .13);
-      ctx.beginPath(); ctx.arc(x + cellSize * .5, y + cellSize * .5, radius, 0, Math.PI * 2);
-      ctx.fillStyle = dark ? `rgba(222,229,218,${.18 + density * .22})` : `rgba(40,72,57,${.12 + density * .19})`;
-      ctx.fill();
-    }
-
-    if (visibleLayers.has('approval')) {
-      const approvalColor = c.approval >= .5
-        ? (dark ? 'rgba(128,194,139,.72)' : 'rgba(53,111,76,.62)')
-        : (dark ? 'rgba(220,154,123,.72)' : 'rgba(167,110,80,.62)');
-      ctx.fillStyle = approvalColor;
-      ctx.fillRect(x + 1, y + cellSize - 2.2, Math.max(1, (cellSize - 2) * c.approval), 1.4);
-    }
-
-    if (visibleLayers.has('wealth')) {
-      const wealth = clamp(c.cash / Math.max(1, c.population) / 70);
-      ctx.beginPath(); ctx.arc(x + 2.8, y + 2.8, .8 + wealth * 1.8, 0, Math.PI * 2);
-      ctx.fillStyle = dark ? `rgba(232,203,122,${.28 + wealth * .4})` : `rgba(135,99,33,${.22 + wealth * .4})`;
-      ctx.fill();
-    }
-
-    if (visibleLayers.has('foodSecurity') && c.foodSecurity < .94) {
-      const pressure = clamp((.94 - c.foodSecurity) / .45);
-      ctx.fillStyle = dark ? `rgba(230,154,123,${.3 + pressure * .5})` : `rgba(166,79,66,${.25 + pressure * .5})`;
-      ctx.fillRect(x, y + cellSize * (1 - pressure), 1.7, Math.max(2, cellSize * pressure));
-    }
-
-    if (visibleLayers.has('crime') && c.crime > .16) {
-      const pressure = clamp((c.crime - .16) / .5);
-      ctx.strokeStyle = dark ? `rgba(238,151,125,${.3 + pressure * .55})` : `rgba(155,65,55,${.28 + pressure * .55})`;
-      ctx.lineWidth = 1 + pressure;
-      ctx.beginPath();
-      ctx.moveTo(x + cellSize - 1.5, y + 1.5);
-      ctx.lineTo(x + cellSize - 1.5 - Math.min(5, cellSize * .28), y + 1.5 + Math.min(5, cellSize * .28));
-      ctx.stroke();
-    }
-
-    if (visibleLayers.has('industry')) {
-      ctx.fillStyle = SECTOR_COLORS[dominantSector(c)];
-      const size = Math.max(1.8, Math.min(3.2, cellSize * .16));
-      ctx.fillRect(x + cellSize - size - 1, y + cellSize - size - 1, size, size);
-    }
+  const heat = overview ? [] : options.layers.filter(isHeatmapLayer);
+  const background = document.createElement('canvas');
+  const terrain = background.getContext('2d')!;
+  const tooltip = canvas.parentElement!.querySelector<HTMLElement>('[role="tooltip"]')!;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let prior: HTMLCanvasElement | undefined;
+  let priorScene: Landscape | undefined;
+  const signals = [
+    ...activity.events.map(e => ({ id: e.cell, glyph: e.glyph, color: e.tone === 'bad' ? '#b43232' : '#437b9c', text: `${t(e.event.level)} · ${formatMapEvent(e.event)}` })),
+    ...activity.markers.map(s => ({ id: s.cell, glyph: s.glyph, color: s.kind === 'industry' ? '#bc8820' : s.tone === 'bad' ? '#b75036' : '#398c56', text: s.label })),
+  ].filter((s, i, all) => all.findIndex(other => other.id === s.id) === i).slice(0, overview ? 4 : 12);
+  let frame = 0, lastFrame = 0, dpr = 1, disposed = false;
+  let view: AtlasView;
+  let drag = activeDrags.get(canvas);
+  if (drag && !canvas.hasPointerCapture(drag.pointer)) {
+    activeDrags.delete(canvas);
+    canvas.removeAttribute('data-panning');
+    drag = undefined;
   }
-
-  function drawFoodFlows(now: number, dark: boolean): void {
-    ctx.save();
-    ctx.lineCap = 'round';
-
-    for (const flow of activity.foodFlows) {
-      const from = m.cells[flow.from], to = m.cells[flow.to];
-      const a = center(from), b = center(to);
-      const strength = flow.strength;
-      ctx.strokeStyle = dark ? `rgba(232,203,122,${0.16 + strength * .22})` : `rgba(122,91,33,${0.14 + strength * .2})`;
-      ctx.lineWidth = 1 + strength * 1.25;
-      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-
-      for (const offset of [0, .5]) {
-        const t = reducedMotion ? .68 : ((now / 1450 + flow.phase + offset) % 1);
-        const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
-        const radius = 1.3 + strength * 1.8;
-        ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2);
-        ctx.fillStyle = dark ? '#f0ce75' : '#8d6a2b'; ctx.fill();
-        ctx.strokeStyle = dark ? '#fff1bc' : '#f8e4a6'; ctx.lineWidth = .8; ctx.stroke();
-      }
-    }
-
-    ctx.restore();
-  }
-
-  function drawMarkerBubble(x: number, y: number, radius: number, glyph: string, tone: ActivityTone, dark: boolean, alpha = 1): void {
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fillStyle = dark ? 'rgba(27,40,43,.91)' : 'rgba(255,255,244,.94)'; ctx.fill();
-    ctx.strokeStyle = toneColor(tone, dark); ctx.lineWidth = 1.2; ctx.stroke();
-    ctx.font = `${Math.max(8, Math.round(radius * 1.25))}px "Apple Color Emoji","Segoe UI Emoji",system-ui`;
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillStyle = toneColor(tone, dark); ctx.fillText(glyph, x, y + .3);
-    ctx.restore();
-  }
-
-  function drawActivity(now: number, dark: boolean): void {
-    drawFoodFlows(now, dark);
-
-    for (const marker of activity.markers) {
-      const c = m.cells[marker.cell], p = center(c);
-      const bob = reducedMotion ? 0 : Math.sin(now / 620 + marker.phase * Math.PI * 2) * 1.5;
-      const radius = Math.max(6.2, Math.min(9.5, cellSize * .34));
-      const x = p.x + cellSize * .18, y = p.y + cellSize * .16 + bob;
-
-      if (marker.layer === 'pollution' && !reducedMotion) {
-        for (let i = 0; i < 2; i += 1) {
-          const t = (now / 1800 + marker.phase + i * .46) % 1;
-          ctx.beginPath();
-          ctx.arc(x + Math.sin(t * 5) * 2, y - radius - t * 12, 1.3 + t * 1.1, 0, Math.PI * 2);
-          ctx.fillStyle = dark ? `rgba(185,196,188,${.34 * (1 - t)})` : `rgba(89,102,92,${.27 * (1 - t)})`;
-          ctx.fill();
-        }
-      }
-
-      drawMarkerBubble(x, y, radius, marker.glyph, marker.tone, dark, marker.kind === 'industry' ? .82 : .96);
-    }
-
-    for (const event of activity.events) {
-      const c = m.cells[event.cell], p = center(c);
-      const radius = Math.max(7.5, Math.min(10.5, cellSize * .4));
-      const x = p.x - cellSize * .23, y = p.y - cellSize * .2;
-      const pulse = reducedMotion ? .45 : ((now / 1150 + event.phase) % 1);
-      ctx.beginPath(); ctx.arc(x, y, radius + 3 + pulse * 10, 0, Math.PI * 2);
-      ctx.strokeStyle = toneColor(event.tone, dark); ctx.globalAlpha = .45 * (1 - pulse); ctx.lineWidth = 1.4; ctx.stroke(); ctx.globalAlpha = 1;
-      drawMarkerBubble(x, y, radius, event.glyph, event.tone, dark);
-    }
-  }
-
-  function eventAt(point: { x: number; y: number }) {
-    return activity.events.find(event => {
-      const c = m.cells[event.cell], p = center(c);
-      const radius = Math.max(7.5, Math.min(10.5, cellSize * .4));
-      const x = p.x - cellSize * .23, y = p.y - cellSize * .2;
-      return Math.hypot(point.x - x, point.y - y) <= radius + 5;
+  let hover: Mapxel | undefined;
+  let projectedFlows: ProjectedFlow[] = [];
+  const point = (e: PointerEvent | WheelEvent): Point => {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+  const center = (cell: Mapxel) => project(view, cell.x, cell.y);
+  const at = (p: Point) => {
+    const cell = tileAt(view, p);
+    return cell.x >= 0 && cell.y >= 0 && cell.x < m.width && cell.y < m.height ? m.cells[cell.y * m.width + cell.x] : undefined;
+  };
+  const markerPosition = (id: number) => {
+    const p = center(m.cells[id]);
+    return { x: p.x, y: p.y - Math.max(14, view.halfWidth * 0.84) };
+  };
+  function signalAt(p: Point) {
+    return signals.find(signal => {
+      const pin = markerPosition(signal.id);
+      return Math.hypot(pin.x - p.x, pin.y - p.y) <= 14;
     });
   }
 
-  function eventTooltipText(marker: (typeof activity.events)[number]): string {
-    const event = marker.event;
-    return `${marker.glyph} ${event.level} · ${event.place} · ${event.property} = ${event.value.toFixed(2)} · ${event.message}`;
+  function flowAt(p: Point): FoodFlow | undefined {
+    let distance = 6;
+    let closest: FoodFlow | undefined;
+    for (const { flow, start, step, length } of projectedFlows) {
+      const x = p.x - start.x, y = p.y - start.y;
+      const progress = (x * step.x + y * step.y) / (length * length);
+      if (progress < 0.1 || progress > 0.9) continue;
+      const offset = Math.abs(x * step.y - y * step.x) / length;
+      if (offset >= distance) continue;
+      distance = offset;
+      closest = flow;
+    }
+    return closest;
   }
 
   function tooltipText(c: Mapxel): string {
     const labels = activity.labelsByCell.get(c.id) ?? [];
-    const parts = [c.name, terrainIdentity(c, m).label];
-    const overview = visibleLayers.size === ALL_LAYERS.length
-      && LAYERS.every(layer => visibleLayers.has(layer.id));
-
-    if (overview) {
-      parts.push(
-        `${Math.round(c.population).toLocaleString()} residents`,
-        `${Math.round(c.approval * 100)}% approval`,
-        `₡${(c.cash / Math.max(1, c.population)).toFixed(0)} / resident`,
-      );
+    const parts = [c.name, t(terrainIdentity(c, m).label)];
+    const residents = t('{1} residents', formatNumber(c.population));
+    const soilWater = () => t('{1} mm in the root zone', formatDecimal(c.soilWaterMm, { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
+    const wealth = (digits: number) => t('₡{1} / resident', formatDecimal(c.cash / Math.max(1, c.population), { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false }));
+    if (m.society === 'agrarian') {
+      if (c.biome === 'water') return t('Sea');
+      const water = cropWaterAvailability(c);
+      parts.push(t(water === 0 ? 'Arid soil' : water < 1 ? 'Dry soil' : 'Moist soil'), soilWater(), residents);
+      if (m.tick > 0) parts.push(t('{1} harvested this month', formatGrainMass(c.foodMade)));
+    } else if (overview) {
+      parts.push(residents, t('{1} approval', formatPercent(c.approval)), wealth(0));
     } else {
       for (const layer of options.layers) {
-        if (layer === 'approval') parts.push(`${Math.round(c.approval * 100)}% approval`);
-        else if (layer === 'wealth') parts.push(`₡${(c.cash / Math.max(1, c.population)).toFixed(1)} / resident`);
-        else if (layer === 'foodSecurity') parts.push(`${Math.round(c.foodSecurity * 100)}% food needs met`);
-        else if (layer === 'crime') parts.push(`${Math.round(c.crime * 100)}% crime pressure`);
-        else if (layer === 'population') parts.push(`${Math.round(c.population).toLocaleString()} residents`);
-        else if (layer === 'pollution') parts.push(`${Math.round(c.pollution * 100)}% pollution`);
-        else if (layer === 'industry') parts.push(`${dominantSector(c)} economy`);
+        if (layer === 'approval') parts.push(t('{1} approval', formatPercent(c.approval)));
+        else if (layer === 'wealth') parts.push(wealth(1));
+        else if (layer === 'foodSecurity') parts.push(t('{1} food needs met', formatPercent(c.foodSecurity)));
+        else if (layer === 'soilWaterMm') parts.push(soilWater());
+        else if (layer === 'crime') parts.push(t('{1} of safety-need value lost to crime pressure', formatPercent(c.crime)));
+        else if (layer === 'population') parts.push(residents);
+        else if (layer === 'pollution') parts.push(t('{1} pollution', formatPercent(c.pollution)));
+        else if (layer === 'industry') parts.push(t(`${dominantSector(c)} economy`));
       }
     }
 
@@ -234,107 +151,266 @@ export function attachMap(canvas: HTMLCanvasElement, options: MapOptions): () =>
     return parts.join(' · ');
   }
 
-  function draw(now = performance.now()): void {
-    const dark = document.body.classList.contains('dark-mode');
-    const rect = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-    const pixelWidth = Math.round(rect.width * dpr), pixelHeight = Math.round(rect.height * dpr);
-    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const w = rect.width, h = rect.height;
-    cellSize = Math.min((w - 38) / m.width, (h - 28) / m.height) * options.zoom;
-    ox = (w - m.width * cellSize) / 2; oy = (h - m.height * cellSize) / 2;
-    ctx.fillStyle = dark ? '#172126' : '#e7efed'; ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = dark ? '#25343a' : '#ccdcd6';
-    for (let y = 12; y < h; y += 19) for (let x = 12; x < w; x += 19) ctx.fillRect(x, y, 1, 1);
-    ctx.fillStyle = dark ? '#78949a' : '#72948a'; ctx.font = 'italic 13px Georgia'; ctx.fillText('The Western Sea', 22, h * .47);
-    ctx.save(); ctx.translate(w - 32, 35); ctx.strokeStyle = dark ? '#718c91' : '#779489'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, 15); ctx.lineTo(0, -7); ctx.lineTo(-3, 0); ctx.moveTo(0, -7); ctx.lineTo(3, 0); ctx.stroke(); ctx.fillStyle = dark ? '#a5bbb2' : '#486c5e'; ctx.font = '10px sans-serif'; ctx.fillText('N', -3, -13); ctx.restore();
 
-    for (const c of m.cells) {
-      if (c.biome === 'water') continue;
-      const x = ox + c.x * cellSize, y = oy + c.y * cellSize;
-      ctx.fillStyle = focusedHeatmap ? heatmapColor(c, focusedHeatmap, dark) : terrainColor(c, dark);
-      ctx.fillRect(x, y, cellSize + .2, cellSize + .2);
-      if (!focusedHeatmap) {
-        ctx.fillStyle = dark ? `rgba(255,255,255,${(c.fertility % .1) * .2})` : `rgba(255,255,255,${(c.fertility % .1) * .55})`;
-        ctx.fillRect(x, y, cellSize, cellSize);
-        drawSummaryLayers(c, x, y, dark);
+  function paintTerrain(surface: CanvasRenderingContext2D, model: Model, landscape: Landscape): void {
+    surface.setTransform(dpr, 0, 0, dpr, 0, 0);
+    paintCountry(surface, view, model, landscape);
+    for (const cell of landscape.land) {
+      const p = center(cell);
+      for (const layer of heat) {
+        diamond(surface, view, p);
+        surface.globalAlpha = heat.length > 1 ? 0.33 : 0.64;
+        surface.fillStyle = layerColor(cell, layer); surface.fill();
       }
-      drawTerrainIdentity(ctx, c, m, x, y, cellSize, Boolean(focusedHeatmap));
-      ctx.strokeStyle = 'rgba(40,72,53,.045)'; ctx.lineWidth = .5; ctx.strokeRect(x, y, cellSize, cellSize);
-      ctx.strokeStyle = 'rgba(62,91,69,.28)'; ctx.lineWidth = 1;
-      for (const [dx, dy, x1, y1, x2, y2] of [[-1, 0, x, y, x, y + cellSize], [1, 0, x + cellSize, y, x + cellSize, y + cellSize], [0, -1, x, y, x + cellSize, y], [0, 1, x, y + cellSize, x + cellSize, y + cellSize]]) {
-        const nx = c.x + dx, ny = c.y + dy, n = nx >= 0 && nx < m.width && ny >= 0 && ny < m.height ? m.cells[ny * m.width + nx] : undefined;
-        if (!n || n.biome === 'water' || n.region !== c.region) { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+      surface.globalAlpha = 1;
+      if (options.roads && model.society !== 'agrarian') {
+        surface.strokeStyle = 'rgba(255,244,208,.58)'; surface.lineWidth = 1;
+        for (const id of model.neighbors[cell.id]) {
+          if (id <= cell.id) continue;
+          const other = center(model.cells[id]);
+          surface.beginPath(); surface.moveTo(p.x, p.y); surface.lineTo(other.x, other.y); surface.stroke();
+        }
       }
-      if (options.selected.has(c.id)) { ctx.fillStyle = dark ? 'rgba(253,247,212,.24)' : 'rgba(253,247,212,.36)'; ctx.fillRect(x, y, cellSize, cellSize); ctx.strokeStyle = dark ? '#d6e7ad' : '#214f3d'; ctx.lineWidth = 1.6; ctx.strokeRect(x + 1, y + 1, cellSize - 2, cellSize - 2); }
-    }
-
-    if (options.roads) {
-      ctx.strokeStyle = 'rgba(255,255,244,.55)'; ctx.lineWidth = 1;
-      for (const c of m.cells) for (const id of m.neighbors[c.id]) if (id > c.id && (options.selected.size ? options.selected.has(c.id) || options.selected.has(id) : c.infrastructure > .58)) {
-        const n = m.cells[id]; ctx.beginPath(); ctx.moveTo(ox + (c.x + .5) * cellSize, oy + (c.y + .5) * cellSize); ctx.lineTo(ox + (n.x + .5) * cellSize, oy + (n.y + .5) * cellSize); ctx.stroke();
+      if (options.selected.has(cell.id)) {
+        diamond(surface, view, p);
+        surface.fillStyle = 'rgba(250,237,156,.22)'; surface.fill();
+        surface.strokeStyle = '#fff3a7'; surface.lineWidth = 2; surface.stroke();
       }
     }
-
-    const names = new Set<string>();
-    for (const c of [...m.cells].sort((a, b) => b.population - a.population)) if (c.biome === 'city' && !names.has(c.name)) {
-      names.add(c.name); const x = ox + (c.x + .5) * cellSize, y = oy + (c.y + .5) * cellSize;
-      ctx.beginPath(); ctx.arc(x, y, 3.1, 0, Math.PI * 2); ctx.fillStyle = dark ? '#26372f' : '#f7f7e8'; ctx.fill(); ctx.strokeStyle = dark ? '#b2c69a' : '#385a46'; ctx.lineWidth = 1.4; ctx.stroke();
-      ctx.font = '600 11px system-ui'; ctx.textAlign = 'center'; ctx.lineWidth = 3.5; ctx.strokeStyle = dark ? '#26372f' : '#e4ead4'; ctx.strokeText(c.name, x, y - 9); ctx.fillStyle = dark ? '#e1e8d7' : '#294b3d'; ctx.fillText(c.name, x, y - 9);
+    surface.textAlign = 'center'; surface.textBaseline = 'top';
+    surface.font = '600 13px "Barlow Condensed","Liberation Sans Narrow",sans-serif';
+    for (const town of landscape.towns) {
+      const p = center(town);
+      const labelY = p.y + view.halfHeight * 0.9;
+      surface.lineWidth = 3.2; surface.strokeStyle = 'rgba(29,43,32,.92)'; surface.strokeText(town.name, p.x, labelY);
+      surface.fillStyle = '#fff7de'; surface.fillText(town.name, p.x, labelY);
     }
-
-    drawActivity(now, dark);
-    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-    if (hover && hover.biome !== 'water') { ctx.strokeStyle = '#fffef2'; ctx.lineWidth = 2; ctx.strokeRect(ox + hover.x * cellSize, oy + hover.y * cellSize, cellSize, cellSize); }
-    if (start && pointer) { ctx.fillStyle = 'rgba(36,84,62,.09)'; ctx.strokeStyle = '#315d48'; ctx.setLineDash([4, 3]); ctx.fillRect(start.x, start.y, pointer.x - start.x, pointer.y - start.y); ctx.strokeRect(start.x, start.y, pointer.x - start.x, pointer.y - start.y); ctx.setLineDash([]); }
-    ctx.fillStyle = dark ? '#9aada4' : '#527568'; ctx.font = '9px system-ui'; ctx.fillText('1 MAPXEL ≈ 4 KM²', 18, h - 17);
   }
 
-  function redraw(): void {
-    draw(performance.now());
+  function motionProgress(now: number): number {
+    return transition && transition.durationMs > 0 && !reducedMotion.matches
+      ? clamp((now - transition.startedAt) / transition.durationMs)
+      : 1;
+  }
+
+  function rebuild(): void {
+    if (disposed) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    dpr = Math.min(3, window.devicePixelRatio || 1);
+    view = fitCountry(scene.land, rect.width, rect.height, options.zoom, options.pan);
+    canvas.width = background.width = Math.round(rect.width * dpr);
+    canvas.height = background.height = Math.round(rect.height * dpr);
+    paintTerrain(terrain, m, scene);
+    if (transition && motionProgress(performance.now()) < 1) {
+      prior ??= document.createElement('canvas');
+      prior.width = background.width;
+      prior.height = background.height;
+      priorScene ??= surveyLandscape(transition.previous);
+      paintTerrain(prior.getContext('2d')!, transition.previous.model, priorScene);
+    }
+    projectedFlows = [];
+    for (const flow of activity.foodFlows) {
+      const a = center(m.cells[flow.from]), b = center(m.cells[flow.to]);
+      if (Math.max(a.x, b.x) < 0 || Math.min(a.x, b.x) > view.width ||
+          Math.max(a.y, b.y) < 0 || Math.min(a.y, b.y) > view.height) continue;
+      const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy);
+      if (length === 0) continue;
+      // Separate opposite directions slightly and keep the endpoints clear.
+      projectedFlows.push({
+        flow,
+        start: { x: a.x + dx * 0.13 - dy / length * 2.4, y: a.y + dy * 0.13 + dx / length * 2.4 },
+        step: { x: dx * 0.74, y: dy * 0.74 },
+        length: length * 0.74,
+      });
+      if (projectedFlows.length >= (overview ? 5 : 24)) break;
+    }
+    draw();
+  }
+
+  function paintFlows(progress: number): void {
+    for (const [index, { flow, start, step, length }] of projectedFlows.entries()) {
+      const strength = Math.sqrt(flow.amount / projectedFlows[0].flow.amount);
+      const width = 0.9 + strength * 1.4;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = 'rgba(64,43,20,.78)'; ctx.lineWidth = width + 1.5;
+      ctx.beginPath(); ctx.moveTo(start.x, start.y); ctx.lineTo(start.x + step.x, start.y + step.y); ctx.stroke();
+      ctx.strokeStyle = '#f9d982'; ctx.lineWidth = width; ctx.stroke();
+
+      const unit = { x: step.x / length, y: step.y / length };
+      const x = start.x + step.x * 0.68, y = start.y + step.y * 0.68;
+      const size = 3 + strength * 1.8;
+      ctx.beginPath();
+      ctx.moveTo(x + unit.x * size, y + unit.y * size);
+      ctx.lineTo(x - unit.x * size - unit.y * size * 0.65, y - unit.y * size + unit.x * size * 0.65);
+      ctx.lineTo(x - unit.x * size + unit.y * size * 0.65, y - unit.y * size - unit.x * size * 0.65);
+      ctx.closePath();
+      ctx.fillStyle = '#f9d982'; ctx.fill();
+      ctx.strokeStyle = '#654820'; ctx.lineWidth = 0.8; ctx.stroke();
+
+      const cargo = (progress - index * 0.038) / 0.82;
+      if (index >= 5 || cargo <= 0 || cargo >= 1) continue;
+      ctx.beginPath();
+      ctx.arc(start.x + step.x * cargo, start.y + step.y * cargo, 3.1 + strength * 1.4, 0, 2 * Math.PI);
+      ctx.fillStyle = '#fff5c3'; ctx.fill();
+      ctx.strokeStyle = '#6e4a21'; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+  }
+
+  function draw(now = performance.now()): void {
+    if (!view || disposed) return;
+    const progress = motionProgress(now);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (prior && progress < 1) {
+      ctx.drawImage(prior, 0, 0);
+      ctx.globalAlpha = progress * progress * (3 - 2 * progress);
+    } else {
+      prior = undefined;
+      priorScene = undefined;
+      transition = undefined;
+    }
+    ctx.drawImage(background, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const highlighted = options.highlightedCell === undefined ? undefined : m.cells[options.highlightedCell];
+    if (highlighted && !options.selected.has(highlighted.id)) {
+      diamond(ctx, view, center(highlighted));
+      ctx.strokeStyle = '#283b34'; ctx.lineWidth = 4; ctx.stroke();
+      ctx.strokeStyle = '#fff2b0'; ctx.lineWidth = 2; ctx.stroke();
+    }
+    paintFlows(progress);
+    for (const s of signals) {
+      const p = markerPosition(s.id);
+      ctx.beginPath(); ctx.moveTo(p.x - 5, p.y + 7); ctx.lineTo(p.x, p.y + 17); ctx.lineTo(p.x + 5, p.y + 7);
+      ctx.fillStyle = s.color; ctx.fill();
+      ctx.beginPath(); ctx.arc(p.x, p.y, 11.5, 0, Math.PI * 2); ctx.fill();
+      ctx.lineWidth = 1.4; ctx.strokeStyle = '#f6e8b8'; ctx.stroke();
+      ctx.fillStyle = 'white'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.font = 'bold 15px "DejaVu Sans",sans-serif'; ctx.fillText(s.glyph, p.x, p.y + 0.5);
+    }
+    if (hover && hover.biome !== 'water') {
+      diamond(ctx, view, center(hover)); ctx.strokeStyle = '#fff6dc'; ctx.lineWidth = 2.3; ctx.stroke();
+    }
+    if (drag?.box && drag.moved) {
+      const { start, last } = drag;
+      ctx.fillStyle = 'rgba(246,239,177,.15)'; ctx.strokeStyle = '#fcf2c9'; ctx.lineWidth = 1;
+      ctx.fillRect(start.x, start.y, last.x - start.x, last.y - start.y);
+      ctx.strokeRect(start.x, start.y, last.x - start.x, last.y - start.y);
+    }
   }
 
   function animate(now: number): void {
-    if (now - lastAnimationFrame > 32) {
-      draw(now);
-      lastAnimationFrame = now;
-    }
-    const freshEventPulse = activity.events.length > 0 && now - activityStartedAt < 2600;
-    if (!reducedMotion && ((options.running && animatedActivity) || freshEventPulse)) animationFrame = requestAnimationFrame(animate);
+    const active = motionProgress(now) < 1;
+    if (!active || now - lastFrame >= 32) { draw(now); lastFrame = now; }
+    if (active) frame = requestAnimationFrame(animate);
   }
-
-  canvas.onpointerdown = e => { start = coords(e); pointer = start; canvas.setPointerCapture(e.pointerId); };
+  canvas.onpointerdown = e => {
+    if (!view || !e.isPrimary || drag) return;
+    const start = point(e);
+    const box = e.button === 0 && e.shiftKey && !e.altKey;
+    drag = { pointer: e.pointerId, start, last: start, box, moved: false };
+    canvas.setPointerCapture(e.pointerId);
+    activeDrags.set(canvas, drag);
+    tooltip.style.display = 'none';
+  };
   canvas.onpointermove = e => {
-    pointer = coords(e); hover = at(pointer);
-    if (hover && hover.biome !== 'water' && !start) {
-      const event = eventAt(pointer);
-      tooltip.textContent = event ? eventTooltipText(event) : tooltipText(hover);
-      canvas.style.cursor = event ? 'help' : '';
-      tooltip.style.display = 'block'; tooltip.style.left = `${Math.min(pointer.x + 12, canvas.clientWidth - 260)}px`; tooltip.style.top = `${Math.max(8, pointer.y - 36)}px`;
-    } else {
-      canvas.style.cursor = '';
-      tooltip.style.display = 'none';
+    const p = point(e);
+    if (drag) {
+      if (e.pointerId !== drag.pointer) return;
+      if (!drag.moved && Math.hypot(p.x - drag.start.x, p.y - drag.start.y) < 5) return;
+      drag.moved = true;
+      const last = drag.last;
+      drag.last = p;
+      if (drag.box) draw();
+      else {
+        canvas.setAttribute('data-panning', '');
+        hover = undefined;
+        options.pan.x += (p.x - last.x) / view.halfWidth;
+        options.pan.y += (p.y - last.y) / view.halfWidth;
+        rebuild();
+      }
+      return;
     }
-    redraw();
+    const signal = signalAt(p);
+    const flow = signal ? undefined : flowAt(p);
+    hover = signal ? m.cells[signal.id] : at(p);
+    if (flow) {
+      hover = undefined;
+      tooltip.textContent = t('{1} → {2} · {3} grain delivered this month',
+        m.cells[flow.from].name, m.cells[flow.to].name, formatGrainMass(flow.amount));
+    } else if (hover && hover.biome !== 'water') {
+      const runoff = scene.riverM3[hover.id];
+      const temperature = formatDecimal(hover.airTemperatureC, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      tooltip.textContent = signal ? `${hover.name} · ${signal.text}` : tooltipText(hover)
+        + ` · ${temperature} °C · ${t('{1} mm precipitation', formatNumber(hover.precipitationMm))}`
+        + (scene.watershed.drainageAreaKm2[hover.id] >= 20 ? ` · ${t('{1} m³ runoff this month', formatNumber(runoff))}` : '');
+    }
+    if (flow || (hover && hover.biome !== 'water')) {
+      tooltip.style.display = 'block';
+      tooltip.style.left = `${Math.max(4, Math.min(p.x + 14, canvas.clientWidth - tooltip.offsetWidth - 5))}px`;
+      tooltip.style.top = `${Math.max(5, Math.min(p.y + 14, canvas.clientHeight - tooltip.offsetHeight - 5))}px`;
+    } else tooltip.style.display = 'none';
+    draw();
   };
   canvas.onpointerup = e => {
-    if (!start) return; const end = coords(e), ids: number[] = [];
-    if (Math.hypot(end.x - start.x, end.y - start.y) < 5) { const c = at(end); if (c && c.biome !== 'water') ids.push(c.id); }
-    else for (const c of m.cells) if (c.biome !== 'water') { const x = ox + (c.x + .5) * cellSize, y = oy + (c.y + .5) * cellSize; if (x >= Math.min(start.x, end.x) && x <= Math.max(start.x, end.x) && y >= Math.min(start.y, end.y) && y <= Math.max(start.y, end.y)) ids.push(c.id); }
-    start = undefined; canvas.releasePointerCapture(e.pointerId); options.onSelect(ids, e.shiftKey); tooltip.style.display = 'none';
+    if (drag?.pointer !== e.pointerId) return;
+    const gesture = drag, end = point(e);
+    drag = undefined;
+    activeDrags.delete(canvas);
+    canvas.removeAttribute('data-panning');
+    if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    if (!gesture.moved && e.button === 0 && !e.altKey) {
+      const pin = signalAt(end);
+      const c = pin ? m.cells[pin.id] : at(end);
+      options.onSelect(c && c.biome !== 'water' ? [c.id] : [], e.shiftKey);
+    } else if (gesture.box && gesture.moved) {
+      const start = gesture.start;
+      const box = scene.land.filter(cell => {
+        const p = center(cell);
+        return p.x >= Math.min(start.x, end.x) && p.x <= Math.max(start.x, end.x)
+          && p.y >= Math.min(start.y, end.y) && p.y <= Math.max(start.y, end.y);
+      });
+      options.onSelect(box.map(cell => cell.id), e.ctrlKey || e.metaKey);
+    }
+    draw();
   };
-  canvas.onpointercancel = () => { start = undefined; pointer = undefined; redraw(); };
-  canvas.onpointerleave = () => { hover = undefined; canvas.style.cursor = ''; tooltip.style.display = 'none'; if (!start) redraw(); };
-  const observer = new ResizeObserver(redraw);
-  const unsubscribeTerrainAtlas = onTerrainAtlasReady(redraw);
-  observer.observe(canvas); redraw();
-  const freshEvents = activity.events.length > 0;
-  if (!reducedMotion && ((options.running && animatedActivity) || freshEvents)) animationFrame = requestAnimationFrame(animate);
-
+  function cancelDrag(e: PointerEvent): void {
+    if (drag?.pointer !== e.pointerId) return;
+    drag = undefined;
+    activeDrags.delete(canvas);
+    canvas.removeAttribute('data-panning');
+    draw();
+  }
+  canvas.onpointercancel = canvas.onlostpointercapture = cancelDrag;
+  canvas.onpointerleave = () => { hover = undefined; tooltip.style.display = 'none'; draw(); };
+  canvas.oncontextmenu = e => e.preventDefault();
+  const zoomBy = (delta: number) => options.onZoom(clamp(options.zoom + delta, 0.6, 3));
+  const wheel = (e: WheelEvent) => { e.preventDefault(); zoomBy(e.deltaY < 0 ? 0.15 : -0.15); };
+  canvas.addEventListener('wheel', wheel, { passive: false });
+  canvas.onkeydown = e => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const key = e.key.toLowerCase();
+    const delta = panKeys[key];
+    if (Array.isArray(delta)) {
+      e.preventDefault();
+      options.pan.x += delta[0];
+      options.pan.y += delta[1];
+      rebuild();
+    } else if (key === '+' || key === '=' || key === '-') {
+      e.preventDefault();
+      zoomBy(key === '-' ? -0.2 : 0.2);
+    } else if (key === '0') {
+      e.preventDefault();
+      options.onResetCamera();
+    }
+  };
+  const observer = new ResizeObserver(rebuild);
+  const unsubscribe = onLandscapeReady(rebuild);
+  observer.observe(canvas); rebuild();
+  if (motionProgress(performance.now()) < 1) frame = requestAnimationFrame(animate);
   return () => {
-    observer.disconnect();
-    unsubscribeTerrainAtlas();
-    cancelAnimationFrame(animationFrame);
+    disposed = true; observer.disconnect(); unsubscribe(); cancelAnimationFrame(frame);
+    canvas.removeEventListener('wheel', wheel); tooltip.style.display = 'none';
+    canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onpointerleave = canvas.onpointercancel = canvas.onlostpointercapture = canvas.oncontextmenu = canvas.onkeydown = null;
   };
 }

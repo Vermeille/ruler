@@ -53,9 +53,9 @@ function opportunities(
 ): Record<Sector, number> {
   return {
     agriculture: sectorOpportunity(cell, model, people, 'agriculture'),
-    manufacturing: sectorOpportunity(cell, model, people, 'manufacturing'),
+    manufacturing: model.society === 'foundations' ? 0 : sectorOpportunity(cell, model, people, 'manufacturing'),
     services: sectorOpportunity(cell, model, people, 'services'),
-    sports: sectorOpportunity(cell, model, people, 'sports'),
+    sports: model.society === 'foundations' ? 0 : sectorOpportunity(cell, model, people, 'sports'),
   };
 }
 

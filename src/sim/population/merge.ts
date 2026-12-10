@@ -44,7 +44,8 @@ function compareBuckets(a: Bucket, b: Bucket): number {
     || Number(a.employed) - Number(b.employed);
 }
 
-function compactCell(model: Model, cell: number): number {
+type Merged = (removed: number, survivor: number) => void;
+function compactCell(model: Model, cell: number, onMerge?: Merged): number {
   const groups = model.populationGroups[cell];
   if (!groups || groups.length < 2) return 0;
 
@@ -72,9 +73,11 @@ function compactCell(model: Model, cell: number): number {
     bucket.groups.sort((a, b) => a.id - b.id);
     const representatives: PopulationGroup[] = [];
     for (const group of bucket.groups) {
-      const match = representatives.find(existing => equivalent(existing, group));
+      const match = representatives.find(existing => equivalent(existing, group)
+        && (model.society !== 'agrarian' || Math.abs(existing.age - group.age) < 1 / 24));
       if (match) {
         combine(match, group);
+        onMerge?.(group.id, match.id);
         merged += 1;
       } else {
         representatives.push(group);
@@ -87,15 +90,15 @@ function compactCell(model: Model, cell: number): number {
 }
 
 /** Keep the oldest ID as the deterministic representative of equivalent local histories. */
-export function mergePopulation(model: Model, cells?: Iterable<number>): number {
+export function mergePopulation(model: Model, cells?: Iterable<number>, onMerge?: Merged): number {
   let merged = 0;
   if (cells) {
     const ordered = [...new Set(cells)].sort((a, b) => a - b);
-    for (const cell of ordered) merged += compactCell(model, cell);
+    for (const cell of ordered) merged += compactCell(model, cell, onMerge);
     return merged;
   }
   for (let cell = 0; cell < model.populationGroups.length; cell += 1) {
-    merged += compactCell(model, cell);
+    merged += compactCell(model, cell, onMerge);
   }
   return merged;
 }

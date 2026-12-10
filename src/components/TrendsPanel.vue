@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n';
 import { computed } from 'vue';
 import { summarize } from '../sim/math';
 import type { Game, Metric } from '../sim/types';
@@ -33,17 +34,17 @@ function range(metric: Metric, percent: boolean): string {
 
 <template>
   <div class="section-intro">
-    <div><span class="eyebrow">A COUNTRY OVER TIME</span><h2>The national accounts</h2><p>Population-weighted living conditions, measured every month.</p></div>
-    <button id="export-data" class="outline" @click="$emit('exportData')">Export monthly data ↓</button>
+    <div><span class="eyebrow">{{ t("A COUNTRY OVER TIME") }}</span><h2>{{ t("The national accounts") }}</h2><p>{{ t("Population-weighted living conditions, measured every month.") }}</p></div>
+    <button id="export-data" class="outline" @click="$emit('exportData')">{{ t("Export monthly data ↓") }}</button>
   </div>
 
   <div class="trend-grid">
     <div v-for="[metric, name, percent] in charts" :key="metric" class="trend-card">
-      <span class="eyebrow">{{ name }}</span>
+      <span class="eyebrow">{{ t(name) }}</span>
       <strong>{{ display(metric, percent) }}</strong>
       <Sparkline :game="game" :metric="metric" :width="350" :height="90" :stroke="metric === 'crime' ? '#b38368' : '#39755d'" />
       <div class="chart-axis"><span>{{ formatMonth(0) }}</span><span>{{ formatMonth(game.model.tick) }}</span></div>
-      <small>Range: {{ range(metric, percent) }}</small>
+      <small>{{ t("Range: {1}", [(range(metric, percent))]) }}</small>
     </div>
   </div>
 </template>

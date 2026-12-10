@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue';
-import { MUTABLE_FIELDS, type Effect, type Metric, type MutableField } from '../sim/types';
-import { traceStep, type PhaseTrace } from '../sim/trace';
+import { MUTABLE_FIELDS, type Effect, type Game, type Metric } from '../sim/types';
+import { step } from '../sim/engine';
+import { traceMonth, type PhaseTrace, type StepTrace } from '../sim/trace';
 import { archetypeAt } from '../sim/population/archetypes';
 import { approvalOf, educationOf, employmentOf, populationOf, wellbeingOf } from '../sim/population/selectors';
 import { createGame } from '../sim/world';
 import RuleLens from './RuleLens.vue';
+import { formatSimValue, formatWaterTransfer, waterFieldNames } from '../ui/sim-units';
+import { formatMonth } from '../ui/format';
+import { effectTouchesTile } from './rule-analysis';
+import RecordedChain from './RecordedChain.vue';
 import './devtools.css';
 
 const SUMMARY_METRICS: { key: Metric; label: string; percent?: boolean }[] = [
@@ -13,47 +18,65 @@ const SUMMARY_METRICS: { key: Metric; label: string; percent?: boolean }[] = [
   { key: 'happiness', label: 'Happiness', percent: true },
   { key: 'foodSecurity', label: 'Food security', percent: true },
   { key: 'employment', label: 'Employment', percent: true },
-  { key: 'crime', label: 'Crime', percent: true },
+  { key: 'crime', label: 'Safety penalty from crime pressure', percent: true },
   { key: 'pollution', label: 'Pollution', percent: true },
   { key: 'wealth', label: 'Wealth' },
   { key: 'output', label: 'Output' },
 ];
 
-const PERCENT_FIELDS = new Set<MutableField>([
-  'children',
-  'seniors',
-  'education',
-  'health',
-  'happiness',
-  'approval',
-  'crime',
-  'pollution',
-  'infrastructure',
-  'employment',
-  'foodSecurity',
-  'sportsInterest',
-  'agriculture',
-  'manufacturing',
-  'services',
-  'sports',
-  'businessHealth',
-]);
-
-const seed = ref('dev-lab');
-const width = ref(18);
-const height = ref(14);
-const mandate = ref(48);
-const game = shallowRef(createGame(seed.value, width.value, height.value, mandate.value));
+const props = defineProps<{ initialGame?: Game; initialCell?: number; initialGroup?: number; initialCause?: string }>();
+const emit = defineEmits<{ returnToMap: [] }>();
+const seed = ref(props.initialGame?.model.seed ?? 'dev-lab');
+const width = ref(props.initialGame?.model.width ?? 18);
+const height = ref(props.initialGame?.model.height ?? 14);
+const mandate = ref(props.initialGame?.model.mandate ?? 48);
+const game = shallowRef(props.initialGame ?? createGame(seed.value, width.value, height.value, mandate.value));
+const view = ref<'records' | 'rules'>(props.initialGame ? 'records' : 'rules');
 const selectedPhaseIndex = ref(0);
 const inspectedRuleId = ref('');
 const selectedRuleId = ref('all');
 const selectedEffectIndex = ref(0);
 const effectFilter = ref('');
-const selectedCellId = ref(firstLandCellId());
-const selectedGroupId = ref(0);
+const localEffectsOnly = ref(props.initialCell !== undefined);
+const selectedCellId = ref(props.initialCell ?? firstLandCellId());
+const selectedGroupId = ref(props.initialGroup ?? 0);
 const navigationNote = ref('');
+type RulePoint = { game: Game; phaseIndex: number; ruleId: string; cell: number };
+const futureLink = shallowRef<{ ahead: number; origin: RulePoint }>();
+const returnPoint = shallowRef<RulePoint>();
 
-const trace = computed(() => traceStep(game.value));
+const trace = shallowRef<StepTrace>({ result: game.value, phases: [] });
+const tracing = ref(false);
+const traceError = ref('');
+let requestedRule = '';
+function yieldToControls() { return new Promise<void>(resolve => setTimeout(resolve, 0)); }
+watch([game, view], async ([start, tab], _previous, onCleanup) => {
+  let cancelled = false;
+  onCleanup(() => { cancelled = true; });
+  trace.value = { result: start, phases: [] };
+  tracing.value = tab === 'rules' && !start.ended;
+  traceError.value = '';
+  if (!tracing.value) { requestedRule = ''; return; }
+  await yieldToControls();
+  if (cancelled) return;
+  try {
+    const month = traceMonth(start), phases: PhaseTrace[] = [];
+    let sliceStart = performance.now(), frame = month.next();
+    while (!frame.done) {
+      phases.push(frame.value);
+      if (performance.now() - sliceStart > 12) {
+        await yieldToControls();
+        if (cancelled) return;
+        sliceStart = performance.now();
+      }
+      frame = month.next();
+    }
+    trace.value = { result: frame.value, phases };
+    if (requestedRule) selectRequestedRule();
+  } catch (error) {
+    if (!cancelled) traceError.value = error instanceof Error ? error.message : String(error);
+  } finally { if (!cancelled) tracing.value = false; }
+}, { immediate: true, flush: 'sync' });
 const currentPhase = computed(() => trace.value.phases[selectedPhaseIndex.value]);
 const activeRuleId = computed(() => {
   const phase = currentPhase.value;
@@ -120,8 +143,10 @@ function effectTarget(effect: Effect): string {
   switch (effect.kind) {
     case 'delta':
       return `cell ${effect.cell} · ${effect.field}`;
+    case 'water-transfer':
+      return `cell ${effect.cell} · ${waterFieldNames[effect.from]} → ${waterFieldNames[effect.to]}`;
     case 'transfer':
-      return `${effect.from} → ${effect.to} · ${effect.resource}`;
+      return `${effect.from} → ${effect.to} · ${effect.resource === 'cash' && effect.tax ? `${effect.tax} tax` : effect.resource === 'cash' && effect.service ? 'patrol pay' : effect.resource}`;
     case 'repayDebt':
       return 'treasury → external · debt principal';
     case 'trade':
@@ -140,23 +165,26 @@ function effectTarget(effect: Effect): string {
   }
 }
 
-function effectAmount(effect: Effect): string {
+function effectAmount(effect: Effect, amount = 'amount' in effect ? effect.amount : 0): string {
   switch (effect.kind) {
     case 'delta':
+      return formatSimValue(effect.field, amount);
+    case 'water-transfer':
+      return formatWaterTransfer(amount);
     case 'transfer':
-    case 'repayDebt':
-      return signed(effect.amount);
     case 'trade':
-      return `${effect.amount.toFixed(3)} @ ${effect.price.toFixed(2)}`;
+      return formatSimValue(effect.resource, amount);
+    case 'repayDebt':
+      return formatSimValue('cash', amount);
     case 'budget':
-      return `debt ${signed(effect.debtDelta)}`;
+      return `debt ${formatSimValue('cash', effect.debtDelta)}`;
     case 'event':
       return 'trigger';
     case 'population-transfer':
     case 'population-transition':
     case 'population-state':
     case 'population-delta':
-      return signed(effect.amount);
+      return formatSimValue('count', amount);
   }
 }
 
@@ -174,6 +202,8 @@ const allEffects = computed(() => {
       id: `${rule.id}:${index}`,
       rule: rule.id,
       effect,
+      allocated: rule.allocated[index],
+      recipients: rule.recipients.get(index),
       target: effectTarget(effect),
     }));
   });
@@ -181,19 +211,18 @@ const allEffects = computed(() => {
 
 const filteredEffects = computed(() => {
   const query = effectFilter.value.trim().toLowerCase();
-  if (!query) return allEffects.value;
-
-  return allEffects.value.filter(row => {
-    return `${row.rule} ${row.effect.kind} ${row.target} ${effectEvidence(row.effect)}`
-      .toLowerCase()
-      .includes(query);
-  });
+  return allEffects.value.filter(row => (!localEffectsOnly.value || effectTouchesTile(row.effect, selectedCellId.value))
+    && (!query || `${row.rule} ${row.effect.kind} ${row.target} ${effectEvidence(row.effect)}`.toLowerCase().includes(query)));
 });
 
-const visibleEffects = computed(() => filteredEffects.value.slice(0, 300));
+const effectPage = ref(0);
+const effectPageSize = 100;
+const visibleEffects = computed(() => filteredEffects.value.slice(effectPage.value * effectPageSize, (effectPage.value + 1) * effectPageSize));
 const selectedEffect = computed(() => visibleEffects.value[selectedEffectIndex.value]);
+function pageEffects(delta: number) { effectPage.value += delta; selectedEffectIndex.value = 0; }
 
 watch(currentPhase, phase => {
+  if (!phase) return;
   if (!phase?.rules.some(rule => rule.id === inspectedRuleId.value)) {
     inspectedRuleId.value = phase?.rules[0]?.id ?? '';
   }
@@ -204,6 +233,7 @@ watch(currentPhase, phase => {
 });
 
 watch(filteredEffects, () => {
+  effectPage.value = 0;
   selectedEffectIndex.value = 0;
 });
 
@@ -238,6 +268,7 @@ function navigateToRule(target: {
   ruleId: string;
   phase: string;
   via: string;
+  monthsAhead?: number;
 }): void {
   const phaseIndex = trace.value.phases.findIndex(phase => phase.phase === target.phase);
   if (phaseIndex < 0) {
@@ -245,10 +276,46 @@ function navigateToRule(target: {
     return;
   }
 
+  futureLink.value = target.monthsAhead ? { ahead: target.monthsAhead, origin: {
+    game: game.value, phaseIndex: selectedPhaseIndex.value, ruleId: activeRuleId.value, cell: selectedCellId.value,
+  } } : undefined;
   selectedPhaseIndex.value = phaseIndex;
   inspectedRuleId.value = target.ruleId;
   selectedRuleId.value = 'all';
-  navigationNote.value = `Followed ${target.via} → ${target.ruleId}; showing current month.`;
+  navigationNote.value = `Followed ${target.via} → ${target.ruleId}, showing current month.`;
+}
+function openFutureRead(): void {
+  const link = futureLink.value;
+  if (!link || game.value.ended) return;
+  let next = trace.value.result;
+  for (let month = 1; month < link.ahead; month++) next = step(next);
+  returnPoint.value = link.origin;
+  futureLink.value = undefined;
+  game.value = next;
+  navigationNote.value = `Showing the traced read in ${formatMonth(next.model.tick + 1)}.`;
+}
+function returnToRead(): void {
+  const point = returnPoint.value;
+  if (!point) return;
+  game.value = point.game;
+  selectedPhaseIndex.value = point.phaseIndex;
+  inspectedRuleId.value = point.ruleId;
+  selectedCellId.value = point.cell;
+  futureLink.value = returnPoint.value = undefined;
+  navigationNote.value = '';
+}
+
+function selectRequestedRule(): void {
+  const id = requestedRule;
+  requestedRule = '';
+  const phase = trace.value.phases.find(item => item.rules.some(rule => rule.id === id));
+  if (phase) navigateToRule({ ruleId: id, phase: phase.phase, via: 'record or catalog' });
+}
+function openRule(id: string): void {
+  if (game.value.ended) return;
+  requestedRule = id;
+  view.value = 'rules';
+  if (!tracing.value) selectRequestedRule();
 }
 
 const cellChanges = computed(() => {
@@ -267,6 +334,7 @@ const cellChanges = computed(() => {
 });
 
 function reset(): void {
+  futureLink.value = returnPoint.value = undefined;
   game.value = createGame(seed.value.trim(), width.value, height.value, mandate.value);
   selectedPhaseIndex.value = 0;
   navigationNote.value = '';
@@ -274,7 +342,8 @@ function reset(): void {
 }
 
 function commitMonth(): void {
-  if (game.value.ended) return;
+  if (game.value.ended || !trace.value.phases.length) return;
+  futureLink.value = returnPoint.value = undefined;
   game.value = trace.value.result;
   selectedPhaseIndex.value = 0;
   navigationNote.value = '';
@@ -309,29 +378,30 @@ function formatMetric(value: number, percent = false): string {
   return value.toFixed(2);
 }
 
-function formatField(field: MutableField, value: number): string {
-  if (PERCENT_FIELDS.has(field)) return `${(value * 100).toFixed(2)}%`;
-  if (Math.abs(value) >= 10_000) return value.toLocaleString(undefined, { maximumFractionDigits: 1 });
-  return value.toFixed(3);
-}
-
 function json(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 </script>
 
 <template>
-  <div class="dev-shell">
+  <div class="dev-shell" lang="en">
     <header class="dev-header">
       <div>
         <span class="dev-kicker">COMMONWEALTH / SIMULATION WORKBENCH</span>
         <h1>See the engine think.</h1>
         <p>Follow each rule from the data it reads, through its local sensitivities and effects, into the later phases it changes.</p>
       </div>
-      <a class="dev-player-link" href="/">← Player UI</a>
+      <button v-if="initialGame" class="dev-button" @click="emit('returnToMap')">← Return to map</button>
+      <a v-else class="dev-player-link" href="/">← Player UI</a>
     </header>
 
-    <section class="dev-controls" aria-label="Simulation setup">
+    <nav class="dev-controls" aria-label="Inspector view">
+      <button class="dev-button" :aria-pressed="view === 'records'" @click="view = 'records'">Recorded chains</button>
+      <button class="dev-button" :aria-pressed="view === 'rules'" :disabled="game.ended" @click="view = 'rules'">Rule interactions</button>
+    </nav>
+    <RecordedChain v-if="view === 'records'" :game="game" :cell="initialCell" :initial-cause="initialCause"
+      @inspect="openRule" @advance="game = step(game)" />
+    <section v-if="view === 'rules'" class="dev-controls" aria-label="Simulation setup">
       <label>
         Seed
         <input v-model="seed" aria-label="Developer seed" />
@@ -349,7 +419,7 @@ function json(value: unknown): string {
         <input v-model.number="mandate" aria-label="Developer mandate" type="number" min="1" max="240" />
       </label>
       <button class="dev-button" @click="reset">Reset world</button>
-      <button class="dev-button primary" :disabled="game.ended" @click="commitMonth">
+      <button class="dev-button primary" :disabled="game.ended || !trace.phases.length" @click="commitMonth">
         Commit month {{ game.model.tick + 1 }}
       </button>
       <div class="dev-state-badge">
@@ -357,8 +427,10 @@ function json(value: unknown): string {
         <span>{{ game.model.width }}×{{ game.model.height }} · {{ game.model.cells.length }} cells</span>
       </div>
     </section>
+    <p v-if="tracing" class="dev-note" role="status">Tracing the phases of {{ formatMonth(game.model.tick + 1) }}…</p>
+    <p v-if="traceError" class="dev-note" role="alert">{{ traceError }}</p>
 
-    <main class="dev-layout">
+    <main v-if="view === 'rules'" class="dev-layout">
       <aside class="dev-phases">
         <div class="dev-panel-heading">
           <span>Execution</span>
@@ -386,6 +458,8 @@ function json(value: unknown): string {
             <h2>{{ currentPhase.phase }}</h2>
             <p>All rules below read the same immutable snapshot. Their effects settle together before the next phase can read the result.</p>
             <p v-if="navigationNote" class="dev-note">{{ navigationNote }}</p>
+            <button v-if="futureLink && navigationNote" class="dev-button" @click="openFutureRead">Inspect this read in {{ formatMonth(game.model.tick + 1 + futureLink.ahead) }}</button>
+            <button v-if="returnPoint" class="dev-button" @click="returnToRead">Return to {{ formatMonth(returnPoint.game.model.tick + 1) }} · {{ returnPoint.ruleId }}</button>
           </div>
           <div class="phase-nav">
             <button class="dev-icon-button" :disabled="selectedPhaseIndex === 0" @click="previousPhase">←</button>
@@ -426,6 +500,10 @@ function json(value: unknown): string {
           :game="game"
           :phase="currentPhase"
           :rule-id="activeRuleId"
+          :selected-cell="selectedCellId"
+          :start-group="selectedCellId === initialCell ? initialGroup : undefined"
+          :start-local="initialCell !== undefined"
+          @select-cell="selectedCellId = $event; localEffectsOnly = true"
           @navigate-rule="navigateToRule"
         />
 
@@ -477,6 +555,7 @@ function json(value: unknown): string {
               <span class="dev-kicker">RAW PROPOSALS</span>
               <h3>{{ filteredEffects.length }} effects before settlement</h3>
             </div>
+            <label><input v-model="localEffectsOnly" type="checkbox" /> Selected tile only</label>
             <input v-model="effectFilter" class="effect-filter" aria-label="Filter effects" placeholder="Filter rule, kind, cell, field…" />
           </div>
 
@@ -494,9 +573,6 @@ function json(value: unknown): string {
                 <span class="effect-amount">{{ effectAmount(row.effect) }}</span>
                 <small>{{ row.rule }}</small>
               </button>
-              <p v-if="filteredEffects.length > visibleEffects.length" class="dev-note">
-                Showing the first {{ visibleEffects.length }} effects. Filter the list to inspect the rest.
-              </p>
               <p v-if="!visibleEffects.length" class="dev-note">No effects match this filter.</p>
             </div>
 
@@ -505,11 +581,29 @@ function json(value: unknown): string {
                 <span class="dev-kicker">RAW EFFECT</span>
                 <h4>{{ selectedEffect.rule }}</h4>
                 <p v-if="effectEvidence(selectedEffect.effect)" class="effect-evidence">{{ effectEvidence(selectedEffect.effect) }}</p>
+                <dl v-if="'amount' in selectedEffect.effect" class="allocation-detail" aria-label="Settlement allocation">
+                  <div><dt>Proposed</dt><dd>{{ effectAmount(selectedEffect.effect) }}</dd></div>
+                  <div><dt>Allocated</dt><dd>{{ effectAmount(selectedEffect.effect, selectedEffect.allocated) }}</dd></div>
+                  <div v-if="selectedEffect.effect.kind === 'delta'"><dt>Tile after all rules in this phase</dt>
+                    <dd>{{ formatSimValue(selectedEffect.effect.field, currentPhase.after.cells[selectedEffect.effect.cell][selectedEffect.effect.field]) }}</dd></div>
+                  <template v-if="selectedEffect.effect.kind === 'water-transfer'">
+                    <div v-if="selectedEffect.effect.from !== 'precipitationMm'"><dt>{{ waterFieldNames[selectedEffect.effect.from] }} after this phase</dt>
+                      <dd>{{ formatSimValue(selectedEffect.effect.from, currentPhase.after.cells[selectedEffect.effect.cell][selectedEffect.effect.from]) }}</dd></div>
+                    <div><dt>{{ waterFieldNames[selectedEffect.effect.to] }} after this phase</dt>
+                      <dd>{{ formatSimValue(selectedEffect.effect.to, currentPhase.after.cells[selectedEffect.effect.cell][selectedEffect.effect.to]) }}</dd></div>
+                  </template>
+                  <div v-if="selectedEffect.recipients"><dt>Receiving groups</dt><dd>{{ selectedEffect.recipients.join(', ') }}</dd></div>
+                </dl>
                 <pre>{{ json(selectedEffect.effect) }}</pre>
               </template>
               <p v-else class="dev-note">Select an effect to inspect its exact payload.</p>
             </div>
           </div>
+          <nav v-if="filteredEffects.length > effectPageSize" class="phase-nav" aria-label="Proposal pages">
+            <button class="dev-button" :disabled="effectPage === 0" @click="pageEffects(-1)">Previous proposals</button>
+            <span>{{ effectPage * effectPageSize + 1 }}–{{ Math.min((effectPage + 1) * effectPageSize, filteredEffects.length) }} / {{ filteredEffects.length }}</span>
+            <button class="dev-button" :disabled="(effectPage + 1) * effectPageSize >= filteredEffects.length" @click="pageEffects(1)">More proposals</button>
+          </nav>
         </section>
       </section>
 
@@ -539,8 +633,8 @@ function json(value: unknown): string {
           </div>
           <div v-for="change in cellChanges" :key="change.field" class="cell-change-row">
             <code>{{ change.field }}</code>
-            <span>{{ formatField(change.field, change.before) }}</span>
-            <span>{{ formatField(change.field, change.after) }}</span>
+            <span>{{ formatSimValue(change.field, change.before) }}</span>
+            <span>{{ formatSimValue(change.field, change.after) }}</span>
             <strong :class="{ positive: change.delta > 0, negative: change.delta < 0 }">{{ signed(change.delta) }}</strong>
           </div>
           <p v-if="!cellChanges.length" class="dev-note">This phase did not change the selected mapxel.</p>
@@ -568,7 +662,9 @@ function json(value: unknown): string {
             <div><dt>Stage / age</dt><dd>{{ selectedGroup.lifeStage }} · {{ selectedGroup.age.toFixed(1) }}</dd></div>
             <div><dt>Work</dt><dd>{{ selectedGroup.employed ? 'employed' : 'not employed' }} · {{ selectedGroup.occupation ?? 'none' }}</dd></div>
             <div><dt>Education</dt><dd>{{ formatMetric(selectedGroup.education, true) }}</dd></div>
-            <div><dt>Income / wealth</dt><dd>{{ selectedGroup.income.toFixed(2) }} / {{ selectedGroup.wealth.toFixed(2) }}</dd></div>
+            <div><dt>Gross earnings</dt><dd>{{ formatSimValue('income', selectedGroup.income) }}</dd></div>
+            <div><dt>Current / accustomed savings</dt><dd>{{ formatSimValue('wealth', selectedGroup.wealth) }} / {{ formatSimValue('usualReserves', selectedGroup.usualReserves) }}</dd></div>
+            <div><dt>Perceived reserve loss</dt><dd>{{ formatSimValue('financialStrain', selectedGroup.financialStrain) }}</dd></div>
             <div><dt>Health</dt><dd>{{ formatMetric(selectedGroup.health, true) }}</dd></div>
             <div><dt>Wellbeing / approval</dt><dd>{{ formatMetric(selectedGroup.wellbeing, true) }} / {{ formatMetric(selectedGroup.approval, true) }}</dd></div>
             <div v-if="selectedArchetype"><dt>Mobility / attachment</dt><dd>{{ formatMetric(selectedArchetype.traits.mobility, true) }} / {{ formatMetric(selectedArchetype.traits.communityAttachment, true) }}</dd></div>

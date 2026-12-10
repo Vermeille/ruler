@@ -1,5 +1,14 @@
 # Simulation contracts and regression strategy
 
+## Agricultural society
+
+- `tests/agrarian-cycle.test.ts` pairs fed and unfed households, opens or closes a neighbor market, follows a newborn through its eighteenth birthday, and compares actual monthly earnings before an occupational change.
+- `tests/agrarian-grain.test.ts` follows ownership, competing seller prices, the pooled family allowance and realized freight invoices. A seeded year reconciles stocks and wallets after every month.
+- `tests/trade-routes.test.ts` grows trails from purchases, closes downstream demand, limits carrier time, compares equal and unequal delivered prices, and relays a purchased load for several months. Reversed trial locations test for tile-order bias.
+- `tests/browser/agrarian.spec.ts` plays the opening simulation on desktop and mobile, follows a group, checks actual shipment accounts in the atlas, and restores a saved month.
+
+
+
 The tests constrain the fictional model as a game. They check explicit rule equations, engine accounting, and policy consequences. A passing test is evidence for the stated seeds, map size, time horizon, and intervention. It is not an economic forecast or a proof for every possible world.
 
 [HISTORICAL_ANALOGUES.md](HISTORICAL_ANALOGUES.md) audits several real-world observations against the mechanics the model can actually represent.
@@ -37,12 +46,12 @@ The names below refer only to the implemented controls. “Communism” and “l
 | Zero taxes and zero services | Cash remains private; loss of public health, environmental, and safety benefits | No public debt is incurred because no services are promised. Health ends near 0.56, crime near 0.13, pollution near 0.25, while private wealth is higher. The displayed `funding` remains 1 by definition when planned spending is zero; it must not be interpreted as funded services. |
 | Zero taxes with baseline service promises; 45% and 65% combined taxes | Constrain both ends of the revenue curve | Zero taxes collect zero and eventually cannot fund promises. The 65% package collects more than 45% in month one but less over months 37–48 as cash and output respond. This is a model-specific Laffer-like effect, not a claim about real taxation. |
 | Maximum manufacturing subsidy; zero health and environment spending | Industrial output competes with food and creates a public-health crisis | Pollution reaches about 0.70 and health about 0.43. A matched manufacturing-subsidy run with ordinary health and environment spending has lower pollution and better health, isolating the service-cut effect. |
-| Maximum sports and manufacturing subsidies | Prolonged severe food shortage and downstream harm | National food coverage drops below 0.5 and stays below 0.6 for at least six months; some cells fall below 0.4. Health and net population finish below the matched baseline. Price and labor feedback eventually ease the shortage. |
+| Maximum sports and manufacturing subsidies | Pay employed workers and measure the public financing cost | With credit available, approximately 99.9% of the promised package is funded and debt rises by about ₡24 per resident over the control. Starting at the borrowing limit and with an empty treasury, the subsidies reduce service funding from 82–83% to about 60% on the two seeds. National food coverage stays above 97%. |
 | One cash-poor cell surrounded by very wealthy cells, with no police or welfare | A local crime and migration hotspot | The poor cell's crime exceeds 0.5 by month 24, more than 0.1 above a matched poor cell with ordinary neighbors; wellbeing and population are lower. Repealing free movement retains more residents in the hotspot. The national crime average changes much less, so the assertion is local. |
 
 `foodSecurity` measures the fraction of monthly food needs met. The society rule now records explicit expected starvation deaths per mapxel when coverage falls below 70%. The extreme food scenario asserts sustained unmet needs, a positive death count over several months, worse health, and a lower net population than its matched baseline. This is a fictional model rate; its numeric magnitude is a gameplay calibration target rather than a historical mortality estimate.
 
-Two observations deserve design review rather than automatic test assertions. Zero tax and zero services can finish with slightly higher approval than the baseline despite worse health and crime, because the direct tax penalty in approval offsets those losses. Maximum taxes and maximum services improve health and crime despite deep fiscal rationing. Both follow the current equations; whether they make good gameplay trade-offs is a calibration choice.
+The income-tax experiment includes a pensioner with zero taxable income and two workers with the same take-home pay under different rates. Holding local conditions constant gives these groups identical experienced wellbeing and approval. A second experiment changes a household’s remembered cushion, then follows financial strain through wellbeing to later approval. In the high-tax, high-spending scenario, health and crime can improve even when the treasury rations the promised services.
 
 ## Constraints for new mechanics
 
@@ -62,3 +71,16 @@ The scenario thresholds are deliberately wider than the measured values. Their r
 - **Sensitivity scans:** sweep each policy lever at several levels and record response curves. Use these to spot flat controls, discontinuities, implausible dominance, and equilibria that make gameplay choices meaningless.
 
 Run `npm test` for the behavioral suite and `npm run build` for TypeScript and bundling. Run `npm run calibrate` when changing default equations or parameters; record seed, map dimensions, month count, event setting, and action sequence with any reported result.
+
+
+## Physical, behavioural and inspection experiments
+
+- `weather.test.ts` balances precipitation against snow, soil storage, evaporation and discharge on every tile for 24 months on three seeds. It covers snowmelt, exhaustion and recovery.
+- `farms.test.ts` checks worker-months, hectares and measured kg, including the land ceiling and the value of an actual failed harvest. `food-shipments.test.ts` checks a cash-limited buyer and both directions of grain traffic through a town with zero net trade.
+- `border-economy.test.ts` isolates external opportunities, cash and route constraints. `household-psychology.test.ts` controls earnings and accumulated savings, removes the appraisal rule in one arm and checks recovery and travel after different household histories.
+- `cohort-composition.test.ts` checks simultaneous shared exposure, care, moves and preservation of evidence. Its 2,048-rule fixture stresses settlement. `rule-schedule.test.ts` separately exercises a dependency chain of 8,000 synthetic rules.
+- `water-settlement.test.ts` makes independent rules compete for soil, snow and monthly precipitation. It checks allocated depths, month and phase boundaries, and conversion of actual runoff to m³. `weather.test.ts` follows the complete water balance from each mapxel to the coastal outlets across three seeds and 24 months.
+- `inspector-links.test.ts` checks local output sensitivity, a delayed quarterly migration decision, a cohort moving during a shared exposure and the savings-appraisal counterfactual. `trace.test.ts` checks parity with the game and cancellation during a preview.
+- `subsidy-payroll.test.ts` checks the preview, full and partial payment, and a place with zero eligible workers. The treasury and local accounts settle transfers against the same eligible workforce.
+- `harvest-mandate.test.ts` compares a localized opening drought with a buffered country, roads with farm grants, and a solvent market with one unable to pay. It checks geographic isolation of the opening conditions, intermediate imports and harvests in kg, the report and saved replay. Browser tests exercise the normal cabinet and year-end report as well as tile-level rule inspection.
+- The tax sweep prints both total crowns/month and the historical series normalized by initial residents. `node --import tsx scripts/tax-sweep.ts --modes=both --rates=0.2,0.45,0.65` compares identical seeds and 48-month horizons. `--fare=0` removes the ferry fare while retaining the inland journey cost.

@@ -17,8 +17,13 @@ import {
   type Mapxel,
 } from './types';
 import { createGame } from './world';
+import { initialWater } from './rules/weather';
+import { harvestDistrict } from './harvest-mandate';
+import { grainRouteKey } from './grain-routes';
+import { foodMassKg } from './units';
 
-const MAX_SAVE_BYTES = 40_000_000;
+// A four-year 36×26 country with a regional subsidy produces a 54 MB journal and world.
+export const MAX_SAVE_BYTES = 128_000_000;
 const MAX_TEXT_LENGTH = 20_000;
 const MAX_CAUSES = 150_000;
 const MAX_ARTICLES = 10_000;
@@ -56,14 +61,14 @@ function parseSave(text: string): Record<string, unknown> {
   }
 
   if (!isRecord(data) || typeof data.version !== 'number'
-    || ![1, 2, 3, 4].includes(data.version) || !isRecord(data.model)) {
+    || ![1, 2, 3, 4, 5, 6].includes(data.version) || !isRecord(data.model)) {
     return fail();
   }
 
   return data;
 }
 
-function migrateSave(data: Record<string, unknown>): void {
+function migrateSave(data: Record<string, unknown>, original: Game): void {
   const model = data.model as Record<string, unknown>;
   if (!isRecord(model.policy)) return fail();
 
@@ -99,6 +104,51 @@ function migrateSave(data: Record<string, unknown>): void {
     model.archetypeModelVersion = ARCHETYPE_MODEL_VERSION;
     data.version = 4;
   }
+
+  if (data.version === 4) {
+    model.foreignMarket = { ...original.model.foreignMarket };
+    model.departures = [];
+    model.diaspora = 0;
+    data.foodShipments = [];
+    if (!Array.isArray(model.cells) || !isSafeString(model.seed) || !isFiniteNumber(model.tick)) return fail();
+    for (const cell of model.cells) {
+      if (!isRecord(cell) || !isFiniteNumber(cell.elevation) || !isFiniteNumber(cell.region)) return fail();
+      Object.assign(cell, initialWater(model.seed, model.tick, cell as unknown as Mapxel));
+    }
+    data.version = 5;
+  }
+  if (data.version === 5) {
+    if (!Array.isArray(model.populationGroups)) return fail();
+    for (const groups of model.populationGroups) {
+      if (!Array.isArray(groups)) return fail();
+      for (const group of groups) {
+        if (!isRecord(group) || !isFiniteNumber(group.wealth)) return fail();
+        group.usualReserves = group.wealth;
+        group.financialStrain = 0;
+      }
+    }
+    data.version = 6;
+  }
+  // Versions 1–6 written before domestic receipts have no observed moves for that month.
+  if (!('domesticMoves' in model)) {
+    model.domesticMoves = [];
+    if (Number(model.tick) > 0) model.domesticMovesKnown = false;
+  }
+  if (!Array.isArray(model.cells)) return fail();
+  const patrolFields = ['patrolHours', 'theftAttempts', 'theftsPrevented'];
+  if (model.cells.every(cell => isRecord(cell) && !('grainRequestKg' in cell))) {
+    for (const cell of model.cells) cell.grainRequestKg = 0;
+  }
+  const taxFields = ['taxablePayroll', 'incomeTaxCollected', 'businessTaxCollected'];
+  const marketFields = ['previousGrainQuote', 'grainSalesMargin', 'farmReturnPerWorker', 'carrierReturnPerWorker'];
+  if (model.cells.every(cell => isRecord(cell) && marketFields.every(field => !(field in cell)))) {
+    for (const cell of model.cells) Object.assign(cell, { previousGrainQuote: cell.price, grainSalesMargin: 0, farmReturnPerWorker: 0, carrierReturnPerWorker: 0 });
+  }
+  for (const fields of [patrolFields, taxFields]) {
+    if (!model.cells.every(cell => isRecord(cell) && fields.every(field => !(field in cell)))) continue;
+    for (const cell of model.cells) for (const field of fields) cell[field] = 0;
+    if (fields === patrolFields && Number(model.tick) > 0) model.patrolReportKnown = false;
+  }
 }
 
 function validateWorldIdentity(model: Record<string, unknown>): Game {
@@ -107,11 +157,12 @@ function validateWorldIdentity(model: Record<string, unknown>): Game {
     || !isFiniteNumber(model.width)
     || !isFiniteNumber(model.height)
     || !isFiniteNumber(model.mandate)
+    || (model.society !== undefined && model.society !== 'foundations' && model.society !== 'agrarian')
   ) {
     return fail();
   }
 
-  return createGame(model.seed, model.width, model.height, model.mandate);
+  return createGame(model.seed, model.width, model.height, model.mandate, model.society ?? 'sandbox');
 }
 
 function validateTimeline(
@@ -146,6 +197,10 @@ function validateCell(saved: unknown, base: Mapxel): void {
     const fieldName = String(field);
     if (isMutableMapxelField(fieldName)) {
       if (!validMapxelFieldValue(fieldName, saved[field], 1e-6)) return fail();
+    } else if (field === 'elevation' || field === 'fertility' || field === 'minerals') {
+      // The trigonometric terrain generator can round its last few bits differently across JS engines.
+      const value = saved[field];
+      if (!isFiniteNumber(value) || value < 0 || value > 1 || Math.abs(value - base[field]) > 8 * Number.EPSILON) return fail();
     } else if (saved[field] !== base[field]) {
       return fail();
     }
@@ -450,8 +505,9 @@ function validateReferences(
   const provenance = data.provenance as Record<string, unknown>;
   const lastEvents = data.lastEvents as Record<string, unknown>;
 
-  for (const causeId of Object.values(provenance)) {
-    if (!knownCauseIds.has(String(causeId))) return fail();
+  for (const value of Object.values(provenance)) {
+    const ids = Array.isArray(value) ? value : [value];
+    if (!ids.length || ids.some(id => typeof id !== 'string' || !knownCauseIds.has(id))) return fail();
   }
 
   for (const tick of Object.values(lastEvents)) {
@@ -469,6 +525,17 @@ function validateHistory(data: Record<string, unknown>, original: Game): void {
   const isSummary = summaryValidator(original);
 
   if (!isSummary(data.initial)) return fail();
+  let district: Set<number> | undefined;
+  if (data.scenario !== undefined) {
+    const saved = data.scenario;
+    if (!isRecord(saved) || saved.id !== 'lean-season') return fail();
+    const opening = harvestDistrict(original.model);
+    const sameIds = (stored: unknown, expected: number[]) => Array.isArray(stored)
+      && stored.length === expected.length && stored.every((id, index) => id === expected[index]);
+    if (saved.town !== opening.town || !sameIds(saved.cells, opening.cells)
+      || !sameIds(saved.marketRoad, opening.marketRoad)) return fail();
+    district = new Set(opening.cells);
+  }
 
   const history = data.history as unknown[];
   for (let index = 0; index < history.length; index += 1) {
@@ -476,6 +543,32 @@ function validateHistory(data: Record<string, unknown>, original: Game): void {
     if (!isRecord(entry) || entry.tick !== index || !isSummary(entry.summary)) {
       return fail();
     }
+    if (entry.grain !== undefined) {
+      const grain = entry.grain;
+      if (original.model.society !== 'agrarian' || index === 0 || !isRecord(grain)) return fail();
+      for (const field of ['harvestedKg', 'eatenKg', 'missedKg', 'carriedKg', 'births']) {
+        if (!isFiniteNumber(grain[field]) || Number(grain[field]) < 0) return fail();
+      }
+    }
+    if (entry.council !== undefined) {
+      const council = entry.council;
+      if (original.model.society !== 'foundations' || index === 0 || !isRecord(council)) return fail();
+      for (const field of ['taxablePayroll', 'incomeTaxCollected', 'businessTaxCollected', 'patrolHours', 'theftAttempts', 'theftsPrevented']) {
+        if (!isFiniteNumber(council[field]) || Number(council[field]) < 0) return fail();
+      }
+      if (!Number.isSafeInteger(council.theftAttempts) || !Number.isSafeInteger(council.theftsPrevented)
+        || Number(council.theftsPrevented) > Number(council.theftAttempts)) return fail();
+    }
+    if (district) {
+      const month = entry.harvest;
+      if (!isRecord(month)) return fail();
+      for (const field of ['population', 'storedKg', 'harvestedKg', 'requiredKg', 'eatenKg', 'importedKg']) {
+        if (!isFiniteNumber(month[field]) || Number(month[field]) < 0) return fail();
+      }
+      const least = month.leastFed;
+      if (least !== null && (!isRecord(least) || !district.has(least.cell as number)
+        || !isFiniteNumber(least.fraction) || least.fraction < 0 || least.fraction > 1)) return fail();
+    } else if (entry.harvest !== undefined) return fail();
   }
 }
 
@@ -484,14 +577,15 @@ export function serialize(game: Game): string {
 }
 
 export function deserialize(text: string): Game {
-  if (text.length > MAX_SAVE_BYTES) {
-    throw new Error('Save file is too large (40 MB maximum).');
+  // UTF-8 needs at most three bytes per UTF-16 code unit. Only count bytes near the limit.
+  if (text.length > MAX_SAVE_BYTES || (text.length > MAX_SAVE_BYTES / 3 && new TextEncoder().encode(text).byteLength > MAX_SAVE_BYTES)) {
+    throw new Error(`Save file is too large (${MAX_SAVE_BYTES / 1_000_000} MB maximum).`);
   }
 
   const data = parseSave(text);
-  migrateSave(data);
   const model = data.model as Record<string, unknown>;
   const original = validateWorldIdentity(model);
+  migrateSave(data, original);
 
   validateTimeline(data, model);
   validateWorldTopology(model, original);
@@ -503,6 +597,29 @@ export function deserialize(text: string): Game {
   validateCollections(data, model);
 
   const isCell = cellValidator(game);
+  if (!Array.isArray(data.foodShipments) || data.foodShipments.length > MAX_CAUSES) return fail();
+  for (const shipment of data.foodShipments) {
+    if (!isRecord(shipment) || !isCell(shipment.from) || !isCell(shipment.to)
+      || !isFiniteNumber(shipment.amount) || shipment.amount <= 0
+      || (shipment.paid !== undefined && (!isFiniteNumber(shipment.paid) || shipment.paid <= 0))
+      || (shipment.freightPaid !== undefined && (!isFiniteNumber(shipment.freightPaid)
+        || shipment.freightPaid < 0 || !isFiniteNumber(shipment.paid) || shipment.freightPaid > shipment.paid))
+      || game.model.cells[Number(shipment.from)].biome === 'water'
+      || game.model.cells[Number(shipment.to)].biome === 'water') return fail();
+  }
+  if (game.model.society === 'agrarian') {
+    const paidCargo = new Map<string, number>();
+    for (const { from, to, amount, paid, freightPaid } of game.foodShipments) {
+      if (paid === undefined || freightPaid === undefined || !game.model.neighbors[from].includes(to)) return fail();
+      const key = grainRouteKey(from, to);
+      paidCargo.set(key, (paidCargo.get(key) ?? 0) + foodMassKg(amount));
+    }
+    for (const [key, route] of Object.entries(game.model.grainRoutes ?? {})) {
+      if (Math.abs(route.carriedKg - (paidCargo.get(key) ?? 0)) > 1e-6) return fail();
+      paidCargo.delete(key);
+    }
+    if (paidCargo.size) return fail();
+  }
   const isTick = tickValidator(Number(model.tick));
   const knownCauseIds = validateCauses(data.causes as unknown[], isCell, isTick,
     Number(model.nextPopulationGroupId));

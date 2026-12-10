@@ -1,8 +1,14 @@
 # Simulation design
 
+## Opening society
+
+`createMandate()` starts the grain country. The map, monthly clock, rule inspector and replay use the same `rulesFor(model)` registry. A grower's grain stock and a buyer's wallet live on their population cohorts. Map stocks sum those accounts and any unclaimed estates. A local purchase moves grain and crowns once. A cross-tile invoice also credits the porters who carried it. An incoming parcel can be sold to the next neighbor in a later month.
+
+The national harvest record sums settled harvests, meals, missed rations and delivered loads. A sack crossing two links appears in freight volume twice, once on each link. A famine is the sum of hunger deaths in particular groups. Weather, stocks, prices and other groups in the same country can differ from what those people experienced.
+
 ## Units and state
 
-One tick is one month; the default mandate is 48 ticks. A mapxel is approximately 4 km². Population is a continuous count of residents, allowing fractional expected births and deaths while independent discrete choices such as migration and retraining are resolved at person-scale cohort quanta. Money is fictional crowns. Food is measured in person-month units: each resident needs one unit each month. Materials are abstract maintenance inputs. Taxable output is a monthly monetary flow measured in crowns/month; it is not a cash balance.
+One tick is one month. The opening grain country lasts 240 months and each mapxel covers 4 km². Its residents, births, hunger deaths and occupational changes are counted in whole people. The four-year political sandbox also supports fractional expected demographic flows. One monthly staple basket contains 18 kg of dry-grain equivalent per resident. Industrial materials are measured in metric tonnes, balances in fictional crowns and taxable output in crowns/month.
 
 Unit semantics are part of the code-writing contract, not metadata hidden in a field registry. `src/sim/types.ts` documents units beside the state shapes maintainers actually read, while `src/sim/units.ts` provides zero-overhead branded constructors such as `crowns(...)`, `personMonths(...)`, `foodPrice(...)`, and `crownsPerMonth(...)`, plus dimensional conversions such as `monthlyFoodNeed`, `foodCoverage`, `oneMonthOf`, and `outputPerPerson`. New tests, fixtures, and formulas should use those constructors/helpers for dimensionful values. `MAPXEL_FIELDS` remains focused on mutation and bounds mechanics.
 
@@ -35,7 +41,7 @@ If one mechanic needs to emit both population and world mutations, represent the
 
 ### Ephemeral step cache
 
-At the start of `step()`, after the working model advances to the month being simulated and before any rule phase runs, the engine builds one immutable `StepCache` from authoritative `PopulationGroup` state. The cache contains per-mapxel population totals, adult/employed counts, employment rate, child/senior shares, population-weighted education/income/wealth/health/wellbeing/approval, and employed occupational shares. Every rule in that month receives the same cache instance.
+At the start of `step()`, after the working model advances to the month being simulated and before any rule phase runs, the engine builds one immutable `StepCache` from authoritative `PopulationGroup` state. The cache contains per-mapxel population totals, adult/employed counts, employment rate, child/senior shares, population-weighted education/income/wealth/health/wellbeing/approval, and occupational counts, shares and health-adjusted worker-months. Every rule in that month receives the same cache instance.
 
 The cache is a read optimization, not state. It is not part of `Game` or `Model`, cannot be written by Effects, is not settled or persisted, and is discarded after the step. A later month rebuilds it from then-authoritative groups. The cache deliberately never falls back to mapxel human projections.
 
@@ -47,21 +53,26 @@ The cache means **step-start population state**. A rule that genuinely needs hum
 
 | Phase | What changes |
 | --- | --- |
-| Production | `people→mapxel`: farms/factories create stocks and output from step-start population, employment, health, and occupations; exports bring external cash |
-| Trade | `mapxel→mapxel`: neighboring places exchange food/materials and cash; roads limit equalization |
+| Weather, precipitation, snowmelt, evaporation, runoff | Air temperature and precipitation determine water entering snow and soil. Competing transfers share the depth available in their source on the mapxel. A later phase can spend the water it received. |
+| Production | Employed farmers harvest grain on available hectares. Factory workers produce materials. |
+| Valuation | Realized harvest and other sectors' activity determine the value of monthly output. |
+| Trade | Export receipts enter local accounts. Neighboring places exchange grain, materials and cash subject to transport and purchasing power. |
 | Consumption | `people→mapxel`: residents consume food and private cash; unmet need sets local food security |
 | Market | `mapxel→mapxel`: scarcity moves prices; insecurity and payroll affordability alter business conditions |
 | Taxation | `mapxel→mapxel`: taxes move private cash to the treasury |
 | Financing | `mapxel→mapxel`: borrowing covers eligible cash shortfalls |
 | Fiscal | `mapxel→mapxel`: interest, services, subsidies, and principal repayment settle |
 | Society | autonomous `mapxel→mapxel` conditions, `people→mapxel` resident environmental pressures, and `mapxel→people` employment |
-| Experience | `mapxel→people`: groups update income, wealth, health, education, wellbeing, approval, and environment/liberty attitudes |
-| Behavior | `people→mapxel` crime pressure plus `people→people` endogenous solidarity/traditionalism drift |
+| Experience | Local earnings, care and learning change the residents who experience them. Nine separate needs contribute to the same wellbeing field. |
+| Household budget | Net earnings and essential expenses change liquid reserves per person. |
+| Appraisal | Groups adjust their customary reserves and perceive losses using the same opening observation. |
+| Behavior | Financial strain weighs on wellbeing. Political approval responds to previously settled wellbeing and the right to assemble. Other rules update crime pressure and social attitudes. |
 | Aging | `people→people`: every group ages one month |
 | Life stage | `people→people`: age thresholds create adults/seniors and retirement transitions |
 | Demographics | `people→people`: yearly births and ordinary mortality |
 | Deprivation | `mapxel→people`: food insecurity causes additional mortality; a mapxel report records the severe component |
 | Migration | `mapxel→people`: groups choose/move to better-fitting places; `people→mapxel`: their proportional pooled cash follows |
+| Border, border accounts | Residents with a reachable port, a sufficiently attractive job offer and affordable passage can leave. The following phase transfers the savings of people who emigrated. |
 | Adaptation | `mapxel→people`: new adults choose occupations and existing adults retrain toward local opportunity |
 | Events | `mapxel→mapxel` world/event consequences plus `mapxel→people` morale experience from the same keyed draw |
 | Projection | `people→mapxel`: final compatibility human fields are materialized for UI/save consumers |
@@ -84,7 +95,7 @@ The open-economy boundary is intentional: firms/households in a cell share a pri
 
 All phases validate finite numbers, nonnegative stocks/accounts, bounded indices, group validity, population consistency, and industry shares summing to one. A failing rule rolls back the **entire tick** because the engine mutates only its working copy. Direction/output mismatches fail before settlement as well.
 
-Save version 4 persists mutable groups and their next ID. Archetype definitions are reconstructed from the seed and model version. Version 1–3 saves construct deterministic population groups from aggregate cell state at the saved tick. Version 1 and 2 saves also load with the wage floor set to zero.
+Save version 6 persists households’ customary reserves and financial strain. Loading an earlier save starts the reference at its saved wealth with zero remembered loss. Version 5 added monthly physical water stocks, food shipment accounting and the overseas labor market. Version 1–3 saves construct population cohorts deterministically from the older aggregates. Current saves validate and replay the recorded state and causal links.
 
 ## Calibrating feedback
 

@@ -1,12 +1,21 @@
-import { clamp, randomAt, summarize } from './math';
+import { clamp, randomAt } from './math';
+import { openLeanSeason, recordOpeningInventory, type MandateKind } from './harvest-mandate';
+import { recordMonth } from './history';
+import { openAgrarian, openFoundations, prepareFarmingTowns } from './foundations';
 import { ARCHETYPE_MODEL_VERSION } from './population/archetypes';
 import { generatePopulation } from './population/generate';
+import { initialWater } from './rules/weather';
+import { openingForeignMarket } from './population/border';
 import type { Game, Mapxel, Model, Policy } from './types';
 import {
   crowns,
   crownsPerMonth,
+  crownsPerPersonMonth,
   foodPrice,
+  kilograms,
   materialUnits,
+  incidents,
+  patrolHours,
   people,
   personMonths,
 } from './units';
@@ -156,11 +165,15 @@ function createCell(
     fertility,
     minerals: clamp(0.18 + elevation * 0.7),
     waterStress: 0,
+    ...initialWater(seed, 0, { biome, elevation, region }),
     population: people(population),
     cash: crowns(population * (25 + urban * 20 + randomAt(seed, id, 'wealth') * 10)),
     food: personMonths(population * (1.5 + agriculture)),
+    grainRequestKg: kilograms(0),
     materials: materialUnits(population * 0.6),
     price: foodPrice(1),
+    previousGrainQuote: foodPrice(1), grainSalesMargin: crownsPerMonth(0),
+    farmReturnPerWorker: crownsPerPersonMonth(0), carrierReturnPerWorker: crownsPerPersonMonth(0),
     scarcityPrice: foodPrice(1),
     children: 0.21,
     seniors: 0.16,
@@ -169,6 +182,12 @@ function createCell(
     happiness: 0.65,
     approval: 0.59,
     crime: 0.1 + urban * 0.04,
+    patrolHours: patrolHours(0),
+    theftAttempts: incidents(0),
+    theftsPrevented: incidents(0),
+    taxablePayroll: crowns(0),
+    incomeTaxCollected: crowns(0),
+    businessTaxCollected: crowns(0),
     pollution: 0.1 + manufacturing * 0.2,
     infrastructure: 0.52 + urban * 0.16,
     employment: 0.91,
@@ -255,6 +274,10 @@ function createModel(
     treasury: crowns(population * 6),
     debt: crowns(0),
     externalCash: crowns(1e12),
+    foreignMarket: openingForeignMarket(cells, neighbors),
+    diaspora: people(0),
+    departures: [],
+    domesticMoves: [],
     budget: {
       revenue: crowns(0),
       spending: crowns(0),
@@ -270,22 +293,29 @@ export function createGame(
   width = 36,
   height = 26,
   mandate = 48,
+  kind: MandateKind = 'sandbox',
 ): Game {
   validateWorldParameters(seed, width, height, mandate);
 
   const shapePhase = randomAt(seed, 'shape') * Math.PI * 2;
   const cells = createCells(seed, width, height, shapePhase);
+  if (kind === 'foundations' || kind === 'agrarian') prepareFarmingTowns(cells);
   const neighbors = createNeighbors(cells, width, height);
   const model = createModel(seed, width, height, mandate, cells, neighbors);
-  const initial = summarize(model);
+  if (kind === 'foundations') openFoundations(model);
+  if (kind === 'agrarian') openAgrarian(model);
+  const scenario = kind === 'lean-season' ? openLeanSeason(model) : undefined;
+  const opening = recordMonth({ model, scenario, foodShipments: [] });
 
-  return {
-    version: 4,
+  const game: Game = {
+    version: 6,
     model,
-    initial,
-    history: [{ tick: 0, summary: initial }],
+    ...(scenario ? { scenario } : {}),
+    initial: opening.summary,
+    history: [opening],
     causes: [],
     actionLog: [],
+    foodShipments: [],
     provenance: {},
     lastEvents: {},
     ended: false,
@@ -302,4 +332,24 @@ export function createGame(
       },
     ],
   };
+  if (scenario) recordOpeningInventory(game, scenario);
+  if (kind === 'foundations') {
+    game.articles[0].headline = 'What should the first tax pay for?';
+    game.articles[0].body = 'Families earn their living on farms and in market towns. Tax receipts pay for police patrols. The same crowns also buy grain at home. You have a year to govern and see what changes in each town.';
+  }
+  if (kind === 'agrarian') {
+    game.articles[0].headline = 'The first harvest';
+    game.articles[0].body = 'Follow a farming household through a harvest. Trace who eats its grain, who buys the surplus, and which tracks carry food out of town.';
+  }
+  return game;
+}
+
+/** Entry point shared by a first visit and the new-country menu. */
+export function createAgrarianGame(seed = 'alder-42', width = 18, height = 14, months = 240): Game {
+  return createGame(seed, width, height, months, 'agrarian');
+}
+
+export function createMandate(seed = 'alder-42', kind: MandateKind = 'agrarian'): Game {
+  if (kind === 'agrarian') return createAgrarianGame(seed);
+  return kind === 'foundations' ? createGame(seed, 18, 14, 12, kind) : createGame(seed, 36, 26, kind === 'lean-season' ? 12 : 48, kind);
 }

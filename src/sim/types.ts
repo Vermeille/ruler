@@ -1,18 +1,27 @@
-import { MUTABLE_FIELDS } from './map-fields';
+import { MUTABLE_FIELDS, type WaterDestination, type WaterSource } from './map-fields';
+import type { HarvestDistrict, HarvestMonth } from './harvest-mandate';
+import type { GrainRoute } from './grain-routes';
 import type {
   Crowns,
   CrownsPerMonth,
+  CrownsPerPersonMonth,
   CrownsPerPerson,
+  Celsius,
   FoodPrice,
   MapxelQuantity,
   MaterialPrice,
   MaterialUnits,
   People,
+  Incidents,
+  PatrolHours,
   PersonMonths,
   QuantityUnit,
+  Quantity,
   UnitTag,
+  WaterDepth,
 } from './units';
 export { MUTABLE_FIELDS };
+export type { WaterDestination, WaterSource };
 
 export const SECTORS = [
   'agriculture',
@@ -95,6 +104,28 @@ export interface PopulationGroup {
   employed: boolean;
   income: number;
   wealth: number;
+  /** Private grain stock in kg/person and its outstanding purchase cost in crowns/person. */
+  grainStockKgPerPerson?: number;
+  grainInventoryCostPerPerson?: number;
+  /** This seller's current and previous asking prices in crowns/kg and last month's realized grain margin in crowns/person. */
+  grainAskPerKg?: number;
+  priorGrainAskPerKg?: number;
+  priorGrainMarginPerPerson?: number;
+  /** Days of a full 18 kg monthly ration missed since the last fully fed month. */
+  missedRationDays?: number;
+  /** Observed monthly amounts per resident, retained through splits and ownership changes. */
+  grainEatenKgPerPerson?: number;
+  grainFromOwnStockKgPerPerson?: number;
+  grainMealsCostPerPerson?: number;
+  grainSoldKgPerPerson?: number;
+  grainReceiptsPerPerson?: number;
+  grainSpendingPerPerson?: number;
+  grainCostOfSalesPerPerson?: number;
+  freightEarningsPerPerson?: number;
+  /** Remembered liquid reserves, crowns per person. */
+  usualReserves: number;
+  /** Perceived loss of the household's customary cushion, from zero to one. */
+  financialStrain: number;
   health: number;
   wellbeing: number;
   approval: number;
@@ -125,6 +156,9 @@ export interface StepPeopleSummary {
   readonly averageWellbeing: number;
   readonly averageApproval: number;
   readonly occupationShares: Readonly<Record<Sector, number>>;
+  readonly occupationCounts: Readonly<Record<Sector, number>>;
+  /** Available worker-months by occupation in the current one-month production period. */
+  readonly laborCapacity: Readonly<Record<Sector, number>>;
 }
 
 /** Ephemeral, immutable summaries available to every rule during one step. */
@@ -133,7 +167,7 @@ export interface StepCache {
 }
 
 type NumericPopulationGroupField = {
-  [K in keyof PopulationGroup]: PopulationGroup[K] extends number ? K : never
+  [K in keyof PopulationGroup]-?: NonNullable<PopulationGroup[K]> extends number ? K : never
 }[keyof PopulationGroup];
 
 export type PopulationStateField =
@@ -141,7 +175,7 @@ export type PopulationStateField =
   | keyof PopulationGroup['attitudes'];
 
 type PrimitivePopulationTransitionField = {
-  [K in keyof PopulationGroup]: PopulationGroup[K] extends string | boolean | null ? K : never
+  [K in keyof PopulationGroup]-?: PopulationGroup[K] extends string | boolean | null ? K : never
 }[keyof PopulationGroup];
 
 export type PopulationTransitionField = PrimitivePopulationTransitionField;
@@ -162,17 +196,31 @@ export interface Mapxel {
   fertility: number;
   minerals: number;
   waterStress: number;
+  /** Monthly air temperature and precipitation; snowpack is liquid-water equivalent. */
+  airTemperatureC: Celsius;
+  precipitationMm: WaterDepth;
+  snowpackMm: WaterDepth;
+  soilWaterMm: WaterDepth;
+  /** Realized atmospheric loss and surface drainage during the current month. */
+  evaporationMm: WaterDepth;
+  runoffMm: WaterDepth;
 
   /** Residents. */
   population: People;
   /** Pooled private money, in crowns. */
   cash: Crowns;
-  /** Stored food, in person-months. */
+  /** Stored food in monthly staple baskets, each weighing 18 kg of dry-grain equivalent. */
   food: PersonMonths;
-  /** Abstract material inventory units. */
+  /** Latest local notice for potential grain buyers and carriers, in kg. */
+  grainRequestKg: Quantity<'kg'>;
+  /** Metric tonnes of processed industrial materials. */
   materials: MaterialUnits;
   /** Crowns per person-month of food. */
   price: FoodPrice;
+  previousGrainQuote: FoodPrice;
+  grainSalesMargin: CrownsPerMonth;
+  farmReturnPerWorker: CrownsPerPersonMonth;
+  carrierReturnPerWorker: CrownsPerPersonMonth;
   /** Scarcity-implied crowns per person-month of food. */
   scarcityPrice: FoodPrice;
 
@@ -183,6 +231,12 @@ export interface Mapxel {
   happiness: number;
   approval: number;
   crime: number;
+  patrolHours: PatrolHours;
+  theftAttempts: Incidents;
+  theftsPrevented: Incidents;
+  taxablePayroll: Crowns;
+  incomeTaxCollected: Crowns;
+  businessTaxCollected: Crowns;
   pollution: number;
   infrastructure: number;
   employment: number;
@@ -259,8 +313,21 @@ export interface Budget {
   funding: number;
 }
 
+/** A settled relocation and the pooled reserves actually paid on that resident cohort's behalf. */
+export interface DomesticMove {
+  from: number;
+  to: number;
+  group: PopulationGroupId;
+  count: People;
+  cashPerPerson: CrownsPerPerson;
+  cashPaid: Crowns;
+}
+
 /** tick/mandate are months; public/external balances are crowns. */
 export interface Model {
+  unclaimedEstates?: Record<number, { cash: Crowns; grainKg: import('./units').Quantity<'kg'>; grainCost: Crowns }>;
+  /** Omitted by open-country and earlier saves. Chooses the playable society and its active rules. */
+  society?: 'agrarian' | 'foundations';
   seed: string;
   archetypeModelVersion: number;
   populationGroups: PopulationGroup[][];
@@ -277,6 +344,18 @@ export interface Model {
   treasury: Crowns;
   debt: Crowns;
   externalCash: Crowns;
+  foreignMarket: { port: number; netPay: CrownsPerPersonMonth; fare: CrownsPerPerson; monthlyOfferChance: number };
+  /** Overseas residents added through settled outward migration since the opening census. */
+  diaspora: People;
+  /** Boundary flows recorded this month from actual cohort departures. */
+  departures: { cell: number; group: number; archetype: number; count: People; savingsPerPerson: CrownsPerPerson }[];
+  domesticMoves: DomesticMove[];
+  /** In the agrarian society only used links acquire a freight record. */
+  grainRoutes?: Record<string, GrainRoute>;
+  /** False when importing a past month whose original game did not record domestic moves. */
+  domesticMovesKnown?: boolean;
+  /** False for imported months without patrol or incident records. */
+  patrolReportKnown?: boolean;
   budget: Budget;
 }
 
@@ -308,14 +387,14 @@ export interface Summary extends Record<Metric, number> {
 
 type SummaryMetricUnit<Key extends keyof Summary> =
   [QuantityUnit<Summary[Key]>] extends [never]
-    ? Key extends 'employment' | 'foodSecurity' ? 'share' : 'index'
+    ? Key extends 'employment' | 'foodSecurity' | 'crime' ? 'share' : 'index'
     : QuantityUnit<Summary[Key]>;
 
 /** Unit tags keyed by the summary contract; branded fields are compiler-checked. */
 export const SUMMARY_METRIC_UNIT_TAGS = {
   approval: 'index',
   happiness: 'index',
-  crime: 'index',
+  crime: 'share',
   foodSecurity: 'share',
   population: 'people',
   wealth: 'crowns/person',
@@ -400,19 +479,26 @@ export interface Article {
 }
 
 export interface History {
+  grain?: { harvestedKg: Quantity<'kg'>; eatenKg: Quantity<'kg'>; missedKg: Quantity<'kg'>; carriedKg: Quantity<'kg'>; births: People };
+  council?: import('./foundations').CouncilAccounts;
   tick: number;
   summary: Summary;
+  harvest?: HarvestMonth;
 }
 
 export interface Game {
-  version: 4;
+  version: 6;
+  scenario?: HarvestDistrict;
   model: Model;
   initial: Summary;
   history: History[];
   causes: Cause[];
   articles: Article[];
   actionLog: { tick: number; action: Action; causeId: string }[];
-  provenance: Record<string, string>;
+  /** Settled shipments during this month. Older saves resume recording on the next step. */
+  foodShipments: { from: number; to: number; amount: PersonMonths; paid?: Crowns; freightPaid?: Crowns }[];
+  /** One or more independent causes that last wrote a field in a settled phase. */
+  provenance: Record<string, string | string[]>;
   lastEvents: Record<string, number>;
   ended: boolean;
 }
@@ -451,7 +537,7 @@ type DeltaEffect = {
 }[MutableField];
 
 type TransferEffect =
-  | { kind: 'transfer'; from: Account; to: Account; resource: 'cash'; amount: Crowns; evidence?: Evidence }
+  | { kind: 'transfer'; from: Account; to: Account; resource: 'cash'; amount: Crowns; domesticMove?: number; service?: 'patrolHours'; tax?: 'income' | 'business'; evidence?: Evidence }
   | { kind: 'transfer'; from: Account; to: Account; resource: 'food'; amount: PersonMonths; evidence?: Evidence }
   | { kind: 'transfer'; from: Account; to: Account; resource: 'materials'; amount: MaterialUnits; evidence?: Evidence };
 
@@ -462,6 +548,14 @@ type TradeEffect =
 export type Effect =
   | DeltaEffect
   | TransferEffect
+  | {
+      kind: 'water-transfer';
+      cell: number;
+      from: WaterSource;
+      to: WaterDestination;
+      amount: WaterDepth;
+      evidence?: Evidence;
+    }
   | {
       kind: 'repayDebt';
       amount: Crowns;
@@ -500,6 +594,8 @@ export type Effect =
       cell: number;
       amount: number;
       change: Partial<Record<PopulationStateField, number>>;
+      /** An actual cross-border purchase by this cohort, including its transport charge. */
+      grainDelivery?: { from: number; to: number; amount: PersonMonths; paid: Crowns; freightPaid: Crowns };
       evidence?: Evidence;
       eventKey?: string;
     }
@@ -509,27 +605,44 @@ export type Effect =
       group?: PopulationGroupId;
       archetype?: ArchetypeId;
       amount: number;
-      cause: 'birth' | 'death';
+      cause: 'birth' | 'death' | 'emigration';
+      foodDeprivation?: true;
       state?: Omit<PopulationGroup, 'id' | 'archetype' | 'count'>;
       evidence?: Evidence;
     };
 
 export const PHASES = [
+  'weather',
+  'precipitation',
+  'snowmelt',
+  'evaporation',
+  'runoff',
   'production',
+  'valuation',
+  'familyProvisions',
+  'familyAllowance',
+  'localGrain',
   'trade',
   'consumption',
   'market',
   'taxation',
   'financing',
   'fiscal',
+  'patrol',
   'society',
   'experience',
+  'householdBudget',
+  'appraisal',
   'behavior',
   'aging',
   'lifeStage',
   'demographics',
   'deprivation',
+  'families',
   'migration',
+  'migrationAccounts',
+  'border',
+  'borderAccounts',
   'adaptation',
   'events',
   'projection',

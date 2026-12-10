@@ -334,11 +334,14 @@
 }
 
 .footprint-cell-block {
+  border: 0;
+  padding: 0;
   min-width: 0;
   min-height: 0;
   border-radius: 2px;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.035);
 }
+.footprint-cell-block.inspected-cell { outline: 2px solid #fff3a7; outline-offset: -2px; }
 
 .footprint-cell-block.water {
   opacity: 0.65;
@@ -406,6 +409,8 @@
   overflow-x: auto;
   padding: 5px 1px 10px;
 }
+.cohort-picker { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin: .7rem 0; color: #b6c8c0; }
+.cohort-picker select { max-width: 100%; padding: .4rem; color: #e4eee6; background: #192323; border: 1px solid #465653; }
 
 .downstream-node {
   position: relative;
@@ -545,3 +550,5 @@
     grid-template-columns: 1fr;
   }
 }
+.rule-scope-controls { display: flex; flex-wrap: wrap; gap: .9rem; color: #b6c8c0; }
+.rule-scope-controls select { color: #e4eee6; background: #192323; padding: .3rem; }

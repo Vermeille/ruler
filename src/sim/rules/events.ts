@@ -14,7 +14,7 @@ type EventThreshold = Readonly<{
 export const EVENT_THRESHOLDS = {
   repeatAfterMonths: 6,
   monitors: [
-    { property: 'society.crime', field: 'crime', label: 'Crime', direction: 'above', warning: 0.35, critical: 0.5 },
+    { property: 'society.crime', field: 'crime', label: 'Safety penalty from crime pressure', direction: 'above', warning: 0.35, critical: 0.5 },
     { property: 'environment.pollution', field: 'pollution', label: 'Pollution', direction: 'above', warning: 0.3, critical: 0.5 },
     { property: 'economy.foodSecurity', field: 'foodSecurity', label: 'Food access', direction: 'below', warning: 0.85, critical: 0.6 },
     { property: 'environment.waterStress', field: 'waterStress', label: 'Water stress', direction: 'above', warning: 0.3, critical: 0.6 },

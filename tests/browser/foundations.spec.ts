@@ -1,0 +1,58 @@
+import { expect, test } from '@playwright/test';
+import { step } from '../../src/sim/engine';
+import { enact } from '../../src/sim/policy';
+import { createMandate } from '../../src/sim/world';
+import { totalCouncilAccounts } from '../../src/sim/foundations';
+import { formatNumber } from '../../src/ui/format';
+
+test('a council governs farms and markets, reads local receipts, and reconciles the year after reloading', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'New country' }).click();
+  await page.getByRole('combobox', { name: 'Mandate', exact: true }).selectOption('foundations');
+  await page.getByRole('button', { name: 'Begin a new mandate' }).click();
+  await expect(page.getByRole('heading', { name: 'Farms and markets' })).toBeVisible();
+  const showCouncil = page.getByRole('button', { name: 'Council budget', exact: true });
+  await showCouncil.click();
+  await expect(page.locator('#police-budget')).toHaveValue('0.4');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.locator('#police-budget').fill('0.6');
+  await page.getByRole('button', { name: 'Review budget' }).click();
+  await expect(page.getByRole('dialog')).toContainText('₡0.60');
+  await page.getByRole('button', { name: 'Enact measure' }).click();
+  await page.getByRole('button', { name: 'Next month' }).click();
+  let actual = step(enact(createMandate('alder-42', 'foundations'), { type: 'spending', service: 'police', amount: 0.6 }));
+  await page.getByRole('button', { name: 'Close panel', exact: true }).click();
+  const canvas = page.locator('#map'), size = (await canvas.boundingBox())!;
+  await canvas.click({ position: { x: size.width / 2, y: size.height / 2 } });
+  const place = Number((await page.locator('.inspector-description').innerText()).match(/Mapxel (\d+)/)![1]);
+  const rows = page.locator('.tile-readings').filter({ has: page.getByText('Taxes & patrols', { exact: true }) });
+  const value = (label: string) => rows.getByText(label, { exact: true }).locator('..').locator('dd');
+  const digits = (number: number) => number.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  await expect(value('Police patrols paid for')).toContainText(digits(actual.model.cells[place].patrolHours));
+  await expect(value('Income tax received')).toContainText(digits(actual.model.cells[place].incomeTaxCollected));
+  await page.getByRole('button', { name: 'Inspect simulation rules' }).click();
+  const catalog = page.getByLabel('Inspect a simulation rule');
+  await expect(catalog.locator('option[value="crime.observed-safety"]')).toHaveCount(1);
+  await expect(catalog.locator('option[value="employment.overseas-offers"]')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Return to map' }).click();
+  await page.reload();
+  await showCouncil.click();
+  await expect(page.locator('#police-budget')).toHaveValue('0.6');
+  await page.getByRole('button', { name: 'Close panel', exact: true }).click();
+  while (!actual.ended) {
+    await page.getByRole('button', { name: 'Next month' }).click();
+    actual = step(actual);
+  }
+  await expect(page.getByRole('dialog', { name: 'The country you leave behind' })).toBeVisible();
+  await page.getByRole('button', { name: 'Close dialog' }).click();
+  await page.getByRole('button', { name: 'Read your legacy' }).click();
+  const accounts = totalCouncilAccounts(actual.history.flatMap(month => month.council ?? []));
+  const report = page.getByRole('region', { name: 'Council accounts' });
+  await expect(report).toContainText('12 recorded months');
+  await expect(report).toContainText(`₡${formatNumber(accounts.incomeTaxCollected)} in income tax`);
+  await expect(report).toContainText(`${formatNumber(accounts.patrolHours)} officer-hours`);
+  expect(errors).toEqual([]);
+});

@@ -1,4 +1,23 @@
 import { SECTORS, type DeepReadonly, type Model, type PopulationGroup, type Sector } from '../types';
+import { crowns, people, type Crowns, type People } from '../units';
+
+/** Residents and money that actually changed place this month. Keep both directions on a road. */
+export function domesticMovementAt(model: DeepReadonly<Model>, cell: number) {
+  const routes = new Map<string, { from: number; to: number; residents: People; due: Crowns; paid: Crowns }>();
+  let arrived = 0, left = 0, received = 0, sent = 0;
+  for (const move of model.domesticMoves) {
+    if (move.from !== cell && move.to !== cell) continue;
+    if (move.to === cell) { arrived += move.count; received += move.cashPaid; }
+    else { left += move.count; sent += move.cashPaid; }
+    const key = `${move.from}:${move.to}`;
+    const route = routes.get(key) ?? { from: move.from, to: move.to, residents: people(0), due: crowns(0), paid: crowns(0) };
+    route.residents = people(route.residents + move.count);
+    route.due = crowns(route.due + move.count * move.cashPerPerson);
+    route.paid = crowns(route.paid + move.cashPaid);
+    routes.set(key, route);
+  }
+  return { arrived: people(arrived), left: people(left), received: crowns(received), sent: crowns(sent), routes: [...routes.values()] };
+}
 
 export function populationOf(model: DeepReadonly<Model>, cell: number): number {
   let total = 0;

@@ -14,6 +14,9 @@ import { archetypeAt } from './archetypes';
 
 export type SectorViability = Record<Sector, number>;
 
+// Scores span 0–1. At twelve decimal places, roundoff from averaging equivalent cohorts is a tie.
+const PRIORITY_RESOLUTION = 1e-12;
+
 export function viabilityOf(
   cell: DeepReadonly<Mapxel>,
   model: DeepReadonly<Model>,
@@ -78,9 +81,9 @@ function employmentTransitions(
         : sectorViability * 0.45
           + archetype.traits.adaptability * 0.3
           + group.education * 0.25;
-      return { group, score };
+      return { group, priority: Math.round(score / PRIORITY_RESOLUTION) };
     })
-    .sort((a, b) => b.score - a.score || a.group.id - b.group.id);
+    .sort((a, b) => b.priority - a.priority || a.group.id - b.group.id);
 
   const effects: Effect[] = [];
   for (const { group } of candidates) {

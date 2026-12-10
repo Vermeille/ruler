@@ -35,7 +35,7 @@ export const populationLifeStageRule: Rule = {
     const effects: Effect[] = [];
     model.populationGroups.forEach((groups, cell) => {
       for (const group of groups) {
-        if (group.lifeStage === 'child' && group.age >= 18) {
+        if (group.lifeStage === 'child' && group.age >= 18 - 1e-9) {
           effects.push({
             kind: 'population-transition',
             cell,
@@ -43,7 +43,7 @@ export const populationLifeStageRule: Rule = {
             amount: group.count,
             transition: { lifeStage: 'adult', occupation: null, employed: false },
           });
-        } else if (group.lifeStage === 'adult' && group.age >= 65) {
+        } else if (group.lifeStage === 'adult' && group.age >= 65 - 1e-9) {
           effects.push({
             kind: 'population-transition',
             cell,

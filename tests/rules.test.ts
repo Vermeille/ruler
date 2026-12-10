@@ -8,12 +8,13 @@ import {
   consumptionRule, environmentRule, eventRule, financingRule, fiscalRule, marketRule,
   migrationCashRule, migrationRule, populationAggregationRule, populationCrimeRule,
   populationDemographicsRule, populationEmploymentRule, populationEnvironmentImpactRule,
-  populationExperienceRule, populationStarvationRule, waterStressRecoveryRule,
-  productionRule, starvationReportRule, taxationRule, tradeRule,
+  populationExperienceRules, populationStarvationRule, waterStressRecoveryRule,
+  productionRule, manufacturingRule, outputRule, exportReceiptsRule, starvationReportRule, taxationRule, tradeRule,
 } from '../src/sim/rules';
 import { buildStepCache } from '../src/sim/step-cache';
+import { CRIME_PRESSURE_CALIBRATION } from '../src/sim/population/crime';
 import type { Effect, Game, Mapxel, MutableField, Rule } from '../src/sim/types';
-import { crowns, crownsPerMonth, foodPrice, materialUnits, people, personMonths } from '../src/sim/units';
+import { crowns, crownsPerMonth, foodPrice, materialUnits, patrolHours, people, personMonths } from '../src/sim/units';
 
 const tiny = () => createGame('rule-contract', 12, 12, 48);
 const land = (g: Game) => g.model.cells.find(c => c.biome !== 'water')!;
@@ -28,11 +29,7 @@ const summedDelta = (all: Effect[], cell: number, field: MutableField) => all
     effect.kind === 'delta' && effect.cell === cell && effect.field === field)
   .reduce((sum, effect) => sum + effect.amount, 0);
 const near = (actual: number, expected: number, tolerance = 1e-7) => assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} != ${expected}`);
-const migrationEffects = (game: Game, draw: number) => [
-  ...effects(migrationRule, game, () => draw),
-  ...effects(migrationCashRule, game, () => draw),
-];
-const outboundMigrants = (game: Game, from: number, draw: number) => migrationEffects(game, draw)
+const outboundMigrants = (game: Game, from: number, draw: number) => effects(migrationRule, game, () => draw)
   .filter((effect): effect is Extract<Effect, { kind: 'population-transfer' }> =>
     effect.kind === 'population-transfer' && effect.from === from)
   .reduce((sum, effect) => sum + effect.amount, 0);
@@ -43,6 +40,11 @@ const expectedOutboundMigrants = (game: Game, from: number, samples = 400) => {
   }
   return total / samples;
 };
+function settledQuarterlyMoves(game: Game) {
+  const before = step(step(game, []), []);
+  const acceptOffers: Rule = { ...migrationRule, run: context => migrationRule.run({ ...context, random: () => 0 }) };
+  return step(before, [acceptOffers, migrationCashRule]).model.domesticMoves;
+}
 const employmentLosses = (all: Effect[]) => all
   .filter((effect): effect is Extract<Effect, { kind: 'population-transition' }> =>
     effect.kind === 'population-transition' && effect.transition.employed === false)
@@ -58,25 +60,27 @@ const environmentEffects = (g: Game) => [
 test('production depends on workers, terrain, weather and Clean Air, with an explicit export receipt', () => {
   const g = tiny(), c = land(g), e = effects(productionRule, g);
   const localPeople = buildStepCache(g.model).peopleByCell[c.id];
-  const labor = localPeople.employmentRate * (.65 + .35 * localPeople.averageHealth);
-  const weather = 1 + Math.sin(g.model.tick * Math.PI / 6) * .09;
-  const food = localPeople.population * localPeople.occupationShares.agriculture * (3 + 2 * c.fertility)
-    * labor * weather * (1 - c.pollution * .18) * (1 - c.waterStress * .6);
+  const farmers = localPeople.occupationCounts.agriculture;
+  const arable = 400 * c.fertility * { plain: .86, hill: .45, forest: .36, city: .22, water: 0 }[c.biome];
+  const food = Math.min(arable, farmers * .5) * (2100 + 1400 * c.fertility) / 12 / 18
+    * localPeople.laborCapacity.agriculture / farmers * Math.min(1, c.soilWaterMm / 40)
+    * (1 - c.pollution * .18) * (1 - c.waterStress * .6);
   near(delta(e, c.id, 'food'), food);
   near(delta(e, c.id, 'foodMade'), food);
   const dry = structuredClone(g); dry.model.cells[c.id].waterStress = .4;
   near(delta(effects(productionRule, dry), c.id, 'foodMade'), food * .76);
-  const output = localPeople.population * labor * (
-    localPeople.occupationShares.agriculture * 6 * c.price
-    + localPeople.occupationShares.manufacturing * 10
-    + localPeople.occupationShares.services * 9 * c.businessHealth
-    + localPeople.occupationShares.sports * (4 + c.sportsInterest * 7)
+  c.foodMade = personMonths(food);
+  const output = food * c.price + 1.6 * (
+    localPeople.laborCapacity.manufacturing * 10
+    + localPeople.laborCapacity.services * 9 * c.businessHealth
+    + localPeople.laborCapacity.sports * (4 + c.sportsInterest * 7)
   );
-  near(delta(e, c.id, 'output'), output - c.output);
-  assert.ok(e.some(x => x.kind === 'transfer' && x.from === 'external' && x.to === c.id && Math.abs(x.amount - output * .65) < 1e-7));
+  near(delta(effects(outputRule, g), c.id, 'output'), output - c.output);
+  c.output = crownsPerMonth(output);
+  assert.ok(effects(exportReceiptsRule, g).some(x => x.kind === 'transfer' && x.from === 'external' && x.to === c.id && Math.abs(x.amount - output * .65) < 1e-7));
   const clean = structuredClone(g); clean.model.policy.laws.cleanAir = true;
-  assert.ok(delta(effects(productionRule, clean), c.id, 'materials') < delta(e, c.id, 'materials'));
-  assert.ok(delta(effects(productionRule, clean), c.id, 'output') < delta(e, c.id, 'output'));
+  assert.ok(delta(effects(manufacturingRule, clean), c.id, 'materials') < delta(effects(manufacturingRule, g), c.id, 'materials'));
+  assert.ok(delta(effects(outputRule, clean), c.id, 'output') < delta(effects(outputRule, g), c.id, 'output'));
 });
 
 test('neighbor trade moves toward equal stock per resident and better roads increase the offer', () => {
@@ -216,7 +220,7 @@ test('environment separates autonomous place dynamics from resident impacts', ()
     return step(variant, [
       environmentRule,
       populationEnvironmentImpactRule,
-      populationExperienceRule,
+      ...populationExperienceRules,
       populationAggregationRule,
     ]).model.cells[c.id].approval;
   };
@@ -234,12 +238,24 @@ test('environment separates autonomous place dynamics from resident impacts', ()
 test('crime pressure emerges from resident circumstances and policy rather than cached employment', () => {
   const base = tiny(), c = land(base);
   const crimeDelta = (game: Game) => delta(effects(populationCrimeRule, game), c.id, 'crime');
+  c.patrolHours = patrolHours(c.population * 0.6);
   const baseline = crimeDelta(base);
+  const baselineUnemployment = 1 - buildStepCache(base.model).peopleByCell[c.id].employmentRate;
 
   const noPolice = structuredClone(base);
-  noPolice.model.policy.spending.police = 0;
+  noPolice.model.cells[c.id].patrolHours = patrolHours(0);
   assert.ok(crimeDelta(noPolice) > baseline,
     'less policing should allow more resident crime pressure to reach the world');
+
+  const unemployed = structuredClone(base);
+  for (const group of unemployed.model.populationGroups[c.id]) {
+    if (group.lifeStage === 'adult') group.employed = false;
+  }
+  const unemploymentShare = 1 - buildStepCache(unemployed.model).peopleByCell[c.id].employmentRate;
+  const expectedOneMonthIncrease = CRIME_PRESSURE_CALIBRATION.monthlyConvergence
+    * CRIME_PRESSURE_CALIBRATION.penaltyAtFullUnemploymentShare
+    * (unemploymentShare - baselineUnemployment);
+  near(crimeDelta(unemployed) - baseline, expectedOneMonthIncrease);
 
   const distressed = structuredClone(base);
   for (const group of distressed.model.populationGroups[c.id]) {
@@ -319,23 +335,15 @@ test('natural demographics remain people-to-people without writing starvation re
     effect.kind === 'delta' && effect.field === 'starvationDeaths'));
 });
 
-test('migration moves population and its cash consequence follows the same planned moves', () => {
+test('moving adults take a proportional share of local reserves and free movement affects their willingness to leave', () => {
   const g = tiny(), a = g.model.cells.find(c => c.biome !== 'water' && g.model.neighbors[c.id].length)!;
   const b = g.model.cells[g.model.neighbors[a.id][0]];
   setResidentWellbeing(g, a.id, .1);
   setResidentWellbeing(g, b.id, .9);
 
-  const open = migrationEffects(g, 0);
-  const populationMoves = open.filter((effect): effect is Extract<Effect, { kind: 'population-transfer' }> =>
-    effect.kind === 'population-transfer' && effect.from === a.id);
-  assert.ok(populationMoves.length > 0);
-  const destination = populationMoves[0].to;
-  const residents = populationMoves.filter(effect => effect.to === destination)
-    .reduce((sum, effect) => sum + effect.amount, 0);
-  const savings = open.find(e => e.kind === 'transfer' && e.resource === 'cash'
-    && e.from === a.id && e.to === destination);
-  assert.ok(savings && savings.kind === 'transfer');
-  near(savings.amount, residents * a.cash / a.population);
+  const moves = settledQuarterlyMoves(g).filter(move => move.from === a.id);
+  assert.ok(moves.length > 0);
+  for (const move of moves) near(move.cashPaid, move.count * a.cash / a.population);
 
   const closed = structuredClone(g);
   closed.model.policy.laws.freeMovement = false;
@@ -369,10 +377,9 @@ test('migration does not request negative savings transfers from a cash-depleted
   a.cash = crowns(-1e-14);
   setResidentWellbeing(g, a.id, .1);
   setResidentWellbeing(g, b.id, .9);
-  const moves = migrationEffects(g, 0).filter(e =>
-    (e.kind === 'transfer' || e.kind === 'population-transfer') && e.from === a.id);
-  assert.ok(moves.some(e => e.kind === 'population-transfer' && e.amount > 0));
-  assert.ok(moves.every(e => 'amount' in e && e.amount >= 0));
+  const moves = settledQuarterlyMoves(g).filter(move => move.from === a.id);
+  assert.ok(moves.length > 0);
+  assert.ok(moves.every(move => move.count > 0 && move.cashPerPerson === 0 && move.cashPaid === 0));
 });
 
 test('high food costs or shortages raise outward migration pressure', () => {
@@ -420,7 +427,7 @@ test('property threshold events are deterministic structured observations with n
     property: 'society.crime',
     value: .57,
     level: 'CRITICAL',
-    message: `Crime in ${selected.name} is above 50% (57% measured).`,
+    message: `Safety penalty from crime pressure in ${selected.name} is above 50% (57% measured).`,
   });
   assert.equal(byProperty.get('environment.pollution')?.level, 'WARNING');
   assert.equal(byProperty.get('economy.foodSecurity')?.level, 'WARNING');

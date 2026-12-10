@@ -229,7 +229,7 @@ test('threshold events are deterministic structured observations, not state chan
     property: 'society.crime',
     value: 0.49,
     level: 'WARNING',
-    message: `Crime in ${focal.name} is above 35% (49% measured).`,
+    message: `Safety penalty from crime pressure in ${focal.name} is above 35% (49% measured).`,
   });
 
   const critical = structuredClone(base);
@@ -241,7 +241,7 @@ test('threshold events are deterministic structured observations, not state chan
     property: 'society.crime',
     value: 0.57,
     level: 'CRITICAL',
-    message: `Crime in ${focal.name} is above 50% (57% measured).`,
+    message: `Safety penalty from crime pressure in ${focal.name} is above 50% (57% measured).`,
   });
   assert.equal(criticalGame.model.cells[focal.id].crime, 0.57,
     'Recording a threshold alert must not change the measured simulation property');

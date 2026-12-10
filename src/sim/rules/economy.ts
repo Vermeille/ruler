@@ -1,7 +1,6 @@
 import { clamp } from '../math';
 import { resolveStepCache } from '../step-cache';
 import {
-  SECTORS,
   type DeepReadonly,
   type Effect,
   type Evidence,
@@ -23,6 +22,7 @@ import {
 } from '../units';
 import { changeToward, delta, isLand, read } from './helpers';
 import { unitOutput, viableJobs } from './wages';
+export { productionRule } from './farms';
 
 // World generation starts ordinary rural infrastructure at 0.52. Treat that as
 // neutral productivity and let better/worse infrastructure modestly change how
@@ -32,79 +32,50 @@ const REFERENCE_INFRASTRUCTURE = 0.52;
 const INFRASTRUCTURE_PRODUCTIVITY_SENSITIVITY = 0.065;
 const INFRASTRUCTURE_NUMERICAL_EPSILON = 1e-6;
 
-// [I] ECONOMY-PRODUCTION1
-// [I] ECONOMY-FARM1
 // [I] ECONOMY-MANUFACTURING1
-// [I] ECONOMY-SECTOR-RETURNS1
-// [I] ECONOMY-CASHFLOW1
-export const productionRule: Rule = {
-  id: 'economy.production',
-  direction: 'people-to-mapxel',
-  phase: 'production',
-  description: 'Settled workers, their health, land, infrastructure, and seasonal weather produce food, materials, and output.',
-  run({ model, cache, random }) {
-    const peopleCache = resolveStepCache(model, cache);
-    return model.cells.filter(isLand).flatMap(cell => {
-      const population = people(peopleCache.peopleByCell[cell.id].population);
-      const localPeople = peopleCache.peopleByCell[cell.id];
-      const weather = 0.96
-        + random(cell.id, 'weather') * 0.08
-        + Math.sin(model.tick * Math.PI / 6) * 0.09;
-      const labor = localPeople.employmentRate * (0.65 + 0.35 * localPeople.averageHealth);
-      const food = personMonths(localPeople.population
-        * localPeople.occupationShares.agriculture
-        * (3 + 2 * cell.fertility)
-        * labor
-        * weather
-        * (1 - cell.pollution * 0.18)
-        * (1 - cell.waterStress * 0.6));
-      const materials = materialUnits(localPeople.population
-        * localPeople.occupationShares.manufacturing
-        * (1.4 + cell.minerals)
-        * labor
-        * (model.policy.laws.cleanAir ? 0.9 : 1));
-      const rawInfrastructureDelta = cell.infrastructure - REFERENCE_INFRASTRUCTURE;
-      const infrastructureDelta = Math.abs(rawInfrastructureDelta) < INFRASTRUCTURE_NUMERICAL_EPSILON
-        ? 0
-        : rawInfrastructureDelta;
-      const infrastructureProductivity = 1
-        + infrastructureDelta * INFRASTRUCTURE_PRODUCTIVITY_SENSITIVITY;
-      const output = crownsPerMonth(localPeople.population * labor * infrastructureProductivity * SECTORS.reduce(
-        (sum, sector) => sum + localPeople.occupationShares[sector] * unitOutput(cell, model, sector), 0,
-      ));
-      const foodEvidence: Evidence | undefined = food < monthlyFoodNeed(population)
-        ? {
-            title: `${cell.name}: local harvest falls short of monthly needs`,
-            detail: `Local farms produced ${food.toFixed(0)} person-months of food for ${localPeople.population.toFixed(0)} residents. The settled worker mix and employment level combine with worker health, fertility, weather, pollution, and water stress to determine the harvest.`,
-            cells: [cell.id],
-            reads: [
-              read(cell, 'pollution', 'Pollution pressure'),
-              read(cell, 'waterStress', 'Water stress'),
-            ],
-            parents: model.populationGroups[cell.id].flatMap(group => [
-              `group:${group.id}:occupation`,
-              `group:${group.id}:employed`,
-              `group:${group.id}:health`,
-            ]),
-          }
-        : undefined;
-
-      return [
-        delta(cell, 'food', food, foodEvidence),
-        delta(cell, 'materials', materials),
-        delta(cell, 'output', crownsPerMonth(output - cell.output)),
-        delta(cell, 'foodMade', personMonths(food - cell.foodMade)),
-        delta(cell, 'foodTraded', personMonths(-cell.foodTraded)),
-        {
-          kind: 'transfer' as const,
-          from: 'external' as const,
-          to: cell.id,
-          resource: 'cash' as const,
-          amount: oneMonthOf(crownsPerMonth(output * 0.65)),
-        },
-      ];
+export const manufacturingRule: Rule = {
+  id: 'industry.materials', direction: 'people-to-mapxel', phase: 'production',
+  description: 'Employed industrial workers produce tonnes of materials using local mineral deposits.',
+  run({ model, cache }) {
+    const workforce = resolveStepCache(model, cache).peopleByCell;
+    return model.cells.filter(isLand).map(cell => {
+      const tonnesPerWorkerMonth = 2.24 + 1.6 * cell.minerals;
+      const cleanProcessYield = model.policy.laws.cleanAir ? 0.9 : 1;
+      return delta(cell, 'materials', materialUnits(workforce[cell.id].laborCapacity.manufacturing
+        * tonnesPerWorkerMonth * cleanProcessYield));
     });
   },
+};
+
+// [I] ECONOMY-PRODUCTION1
+// [I] ECONOMY-SECTOR-RETURNS1
+export const outputRule: Rule = {
+  id: 'workplace.output', direction: 'people-to-mapxel', phase: 'valuation',
+  description: 'The local value of the harvest and nonfarm work enters monthly gross output in crowns.',
+  run({ model, cache }) {
+    const workforce = resolveStepCache(model, cache).peopleByCell;
+    return model.cells.filter(isLand).map(cell => {
+      const labor = workforce[cell.id].laborCapacity;
+      const improvement = cell.infrastructure - REFERENCE_INFRASTRUCTURE;
+      const productivity = 1 + (Math.abs(improvement) < INFRASTRUCTURE_NUMERICAL_EPSILON ? 0 : improvement)
+        * INFRASTRUCTURE_PRODUCTIVITY_SENSITIVITY;
+      // Scenario assumption: each crown of nonfarm gross earning capacity supports 1.6 crowns of gross output.
+      const nonfarm = (['manufacturing', 'services', 'sports'] as const).reduce(
+        (sum, sector) => sum + labor[sector] * unitOutput(cell, model, sector) * 1.6, 0);
+      // Transport and handling add value to goods taken to market, including the harvest.
+      const output = (cell.foodMade * cell.price + nonfarm) * productivity;
+      return delta(cell, 'output', crownsPerMonth(output - cell.output));
+    });
+  },
+};
+
+// [I] ECONOMY-CASHFLOW1
+export const exportReceiptsRule: Rule = {
+  id: 'trade.external-receipts', direction: 'mapxel-to-mapxel', phase: 'trade',
+  description: 'External customers pay 65% of monthly gross output into the domestic economy.',
+  run: ({ model }) => model.cells.filter(isLand).map(cell => ({
+    kind: 'transfer', from: 'external', to: cell.id, resource: 'cash', amount: crowns(cell.output * 0.65),
+  })),
 };
 
 function tradeEvidence(
@@ -122,6 +93,9 @@ function tradeEvidence(
     detail: `${amount.toFixed(0)} person-months of food offered along a neighboring road. Settlement is limited by available stock and cash. Transport links determine how quickly shortages can be relieved.`,
     cells: [buyer.id, seller.id],
     reads: [
+      read(seller, 'food', 'Seller staple stock (18 kg baskets)'),
+      read(buyer, 'food', 'Buyer staple stock (18 kg baskets)'),
+      read(buyer, 'cash', 'Cash available to pay (crowns)'),
       read(buyer, 'foodSecurity', 'Buyer food security'),
       read(buyer, 'infrastructure', 'Buyer transport access'),
     ],
@@ -216,6 +190,8 @@ export const consumptionRule: Rule = {
             cells: [cell.id],
             reads: [
               read(cell, 'food', 'Available food'),
+              read(cell, 'foodMade', 'Local harvest (18 kg baskets)'),
+              read(cell, 'foodTraded', 'Net deliveries (18 kg baskets)'),
               read(cell, 'infrastructure', 'Transport access'),
             ],
           }

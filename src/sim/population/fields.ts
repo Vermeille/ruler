@@ -8,6 +8,8 @@ export type PopulationStateFieldSpec = {
   min?: number;
   max?: number;
   mergeTolerance: MergeTolerance;
+  /** This account exists only for residents of the agrarian society. */
+  grainAccount?: boolean;
 };
 
 export type PopulationTransitionFieldSpec = {
@@ -29,6 +31,22 @@ export const POPULATION_STATE_FIELDS = {
   education: { storage: 'group', min: 0, max: 1, mergeTolerance: 0.03 },
   income: { storage: 'group', min: 0, mergeTolerance: 0.75 },
   wealth: { storage: 'group', min: 0, mergeTolerance: 2 },
+  grainStockKgPerPerson: { storage: 'group', min: 0, mergeTolerance: 1, grainAccount: true },
+  missedRationDays: { storage: 'group', min: 0, mergeTolerance: 0.01, grainAccount: true },
+  grainInventoryCostPerPerson: { storage: 'group', min: 0, mergeTolerance: 0.1, grainAccount: true },
+  grainAskPerKg: { storage: 'group', min: 0, mergeTolerance: 0.00001, grainAccount: true },
+  priorGrainAskPerKg: { storage: 'group', min: 0, mergeTolerance: 0.00001, grainAccount: true },
+  priorGrainMarginPerPerson: { storage: 'group', mergeTolerance: 0.01, grainAccount: true },
+  grainEatenKgPerPerson: { storage: 'group', min: 0, max: 18, mergeTolerance: 0.5, grainAccount: true },
+  grainFromOwnStockKgPerPerson: { storage: 'group', min: 0, max: 18, mergeTolerance: 0.5, grainAccount: true },
+  grainMealsCostPerPerson: { storage: 'group', min: 0, mergeTolerance: 0.1, grainAccount: true },
+  grainSoldKgPerPerson: { storage: 'group', min: 0, mergeTolerance: 0.5, grainAccount: true },
+  grainReceiptsPerPerson: { storage: 'group', min: 0, mergeTolerance: 0.1, grainAccount: true },
+  grainSpendingPerPerson: { storage: 'group', min: 0, mergeTolerance: 0.1, grainAccount: true },
+  grainCostOfSalesPerPerson: { storage: 'group', min: 0, mergeTolerance: 0.1, grainAccount: true },
+  freightEarningsPerPerson: { storage: 'group', min: 0, mergeTolerance: 0.1, grainAccount: true },
+  usualReserves: { storage: 'group', min: 0, mergeTolerance: 2 },
+  financialStrain: { storage: 'group', min: 0, max: 1, mergeTolerance: 0.04 },
   health: { storage: 'group', min: 0, max: 1, mergeTolerance: 0.03 },
   wellbeing: { storage: 'group', min: 0, max: 1, mergeTolerance: 0.04 },
   approval: { storage: 'group', min: 0, max: 1, mergeTolerance: 0.04 },
@@ -62,7 +80,7 @@ export function readPopulationStateField(
   const spec: PopulationStateFieldSpec = POPULATION_STATE_FIELDS[field];
   return spec.storage === 'attitudes'
     ? group.attitudes[field as keyof PopulationGroup['attitudes']]
-    : Number(group[field as keyof PopulationGroup]);
+    : Number(group[field as keyof PopulationGroup] ?? (spec.grainAccount ? 0 : NaN));
 }
 
 export function writePopulationStateField(
@@ -75,6 +93,7 @@ export function writePopulationStateField(
     group.attitudes[field as keyof PopulationGroup['attitudes']] = value;
     return;
   }
+  if (spec.grainAccount && value === 0 && !(field in group)) return;
   (group as unknown as Record<string, unknown>)[field] = value;
 }
 
@@ -109,6 +128,7 @@ export function validPopulationStateValue(
   epsilon = 0,
 ): boolean {
   const spec: PopulationStateFieldSpec = POPULATION_STATE_FIELDS[field];
+  if (value === undefined && spec.grainAccount) return true;
   if (typeof value !== 'number' || !Number.isFinite(value)) return false;
   if (spec.min !== undefined && value < spec.min - epsilon) return false;
   if (spec.max !== undefined && value > spec.max + epsilon) return false;

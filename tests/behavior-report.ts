@@ -51,6 +51,7 @@ const MAP_UNIT_TAGS = LOCAL_UNIT_TAGS satisfies Record<BehaviorMapMetric, UnitTa
 
 function metricLabel(metric: BehaviorLocalMetric): string {
   if (metric === 'health') return 'health access';
+  if (metric === 'crime') return 'safety-need penalty from crime pressure';
   if (metric === 'residentHealth') return 'resident health';
   if (metric === 'foodSecurity') return 'food security';
   if (metric === 'starvationDeaths') return 'starvation deaths';

@@ -29,6 +29,7 @@ export function buildStepCache(model: DeepReadonly<Model>): DeepReadonly<StepCac
     let wellbeing = 0;
     let approval = 0;
     const occupationCounts = zeroOccupationShares();
+    const laborCapacity = zeroOccupationShares();
 
     for (const group of groups) {
       const count = group.count;
@@ -55,6 +56,8 @@ export function buildStepCache(model: DeepReadonly<Model>): DeepReadonly<StepCac
       if (group.occupation === null) continue;
       workerPopulation += count;
       occupationCounts[group.occupation] += count;
+      // Fraction of a full worker-month available for production at this health level.
+      laborCapacity[group.occupation] += count * (0.65 + 0.35 * group.health);
     }
 
     const populationDivisor = Math.max(population, 1e-12);
@@ -80,6 +83,8 @@ export function buildStepCache(model: DeepReadonly<Model>): DeepReadonly<StepCac
       averageWellbeing: wellbeing / populationDivisor,
       averageApproval: approval / populationDivisor,
       occupationShares: Object.freeze(occupationShares),
+      occupationCounts: Object.freeze(occupationCounts),
+      laborCapacity: Object.freeze(laborCapacity),
     };
     return Object.freeze(summary);
   });
