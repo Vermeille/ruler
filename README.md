@@ -13,14 +13,16 @@ Open the local URL printed by Vite (normally http://localhost:5173). `npm run bu
 
 Choose **English** or **Français** under **⋯ → Session options → Language**. The game uses a supported browser language on the first visit and remembers your selection in that browser.
 
-To run the production build with Docker, build the image from the repository root and start it on port 8080:
+The Docker image serves the recovered **Executive Office** frontend. Build it from the repository root and start it on port 8080:
 
 ```sh
 docker build -t commonwealth .
 docker run --rm -p 127.0.0.1:8080:80 commonwealth
 ```
 
-Open `http://localhost:8080` to play. To continue a mandate from a different host or port, export its save and import it at the new address.
+Open `http://localhost:8080/` to play. The original `/narrative.html` URL also works. To continue a mandate from a different host or port, export its save and import it at the new address.
+
+Docker serves the static release under `deploy/executive-office/`. The recovered release includes the Desk and Atlas. The live Clerk connection and the optional Cohort Explorer are unavailable.
 
 ## Playing the grain country
 
