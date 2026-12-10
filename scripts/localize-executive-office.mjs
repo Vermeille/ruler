@@ -48,6 +48,15 @@ const renderHooks = [
     'Wt.className=yn,officeLocale.setElementText(Wt,Qt),$.append(Wt)'],
   ['w("div",Nse,[A(P)?',
     'w("div",Nse,[w("div",{class:"poc-language-field"},[w("label",{for:"poc-language"},"Language"),w("select",{id:"poc-language",value:officeLocale.language(),onChange:officeLocale.select},[w("option",{value:"en",lang:"en"},"English"),w("option",{value:"fr",lang:"fr"},"Français")])]),A(P)?'],
+  ['A(f)==="signed-out"?(C(),R(Ce,{key:1},[b[151]||(b[151]=w("p",null,[be("Run "),w("code",null,"codex login"),be(" in a terminal to connect your ChatGPT account.")],-1)),w("button",{type:"button",onClick:b[3]||(b[3]=K=>A(o).refreshStatus())},"Refresh connection")],64)):A(f)==="unavailable"?',
+    'A(f)==="signed-out"||A(f)==="chatgpt"?(C(),R(Ce,{key:1},[w("button",{type:"button",onClick:officeLocale.clerkSettings},A(f)==="chatgpt"?"Manage GPT connection":"Connect GPT")],64)):A(f)==="unavailable"?'],
+  ['"The local ChatGPT bridge is unavailable."', '"GPT is unavailable on this server. You can still draft offline."'],
+  ['"ChatGPT connected"', '"GPT connected"'],
+  ['"ChatGPT sign-in needed"', '"Connect GPT"'],
+  ['"Checking ChatGPT"', '"Checking GPT"'],
+  ['"ChatGPT unavailable"', '"GPT unavailable"'],
+  ['"Connect ChatGPT to ask questions about this report."', '"Connect GPT to ask questions about this report."'],
+  ['"Prepared bills work here now. Connect ChatGPT to review a law in your own words."', '"Prepared bills work here now. Connect GPT to review a law in your own words."'],
 ];
 for (const [from, to] of renderHooks) bundle = replaceOnce(bundle, from, to);
 
@@ -65,7 +74,7 @@ await mkdir(destination, { recursive: true });
 if ((await readdir(destination)).length) throw new Error('The output directory must be empty.');
 await cp(source, destination, {
   recursive: true,
-  filter: path => resolve(path) !== assetPath && !path.endsWith('.mjs'),
+  filter: path => resolve(path) !== assetPath && resolve(path) !== resolve(source, 'server') && !path.endsWith('.mjs'),
 });
 const localeOutput = resolve(destination, 'i18n', version);
 await mkdir(localeOutput, { recursive: true });

@@ -22,7 +22,15 @@ docker run --rm -p 127.0.0.1:8080:80 commonwealth
 
 Open `http://localhost:8080/` to play. The original `/narrative.html` URL also works. Choose **English** or **Français** under **Menu → Language**. The language changes live and the browser remembers your choice. To continue a mandate from a different host or port, export its save and import it at the new address.
 
-The Docker build adds localization to the static release under `deploy/executive-office/` and publishes it at both paths. The translation catalogues live in `deploy/executive-office/i18n/`. Missing translations use the original text. The live Clerk connection and the optional Cohort Explorer are unavailable.
+The Docker build adds localization to the recovered release and serves it at both paths. The translation catalogues live in `deploy/executive-office/i18n/`. Missing translations use the original text. The optional Cohort Explorer is unavailable.
+
+### Connect GPT
+
+Set `OPENAI_API_KEY` and `CLERK_ACCESS_CODE` as runtime secrets in the deployment. Generate a private code with `openssl rand -hex 24` and share it with players who may use your OpenAI API project. They enter it under **Menu → Connect GPT** and turn off **Offline drafting** if it is checked. The API key stays server-side. Sessions expire after four hours or a server restart. API usage is billed to the configured project.
+
+The default model is `gpt-5.4-mini`. Set `OPENAI_MODEL` to override it. The game works offline without either secret. For a local GPT-enabled run, set `CLERK_ORIGIN` to the exact browser origin, such as `http://localhost:8080`. Non-local deployments use HTTPS. The default origin is `https://game.vermeille.fr`.
+
+Run `node --test tests/executive-office-*.test.mjs` to check the Clerk, access-code flow, and Responses API contract against mocked responses.
 
 ## Playing the grain country
 

@@ -142,6 +142,10 @@ export function language() {
   return current;
 }
 
+export function clerkSettings() {
+  location.assign(`/__commonwealth/connect?lang=${current}`);
+}
+
 export function select(event) {
   const selected = event.target.value;
   if (selected === current || !options.has(selected)) return;

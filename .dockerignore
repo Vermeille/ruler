@@ -10,5 +10,7 @@
 !deploy/executive-office/i18n/
 !deploy/executive-office/i18n/*.mjs
 !deploy/executive-office/i18n/*.css
+!deploy/executive-office/server/
+!deploy/executive-office/server/*.mjs
 !scripts/
 !scripts/localize-executive-office.mjs

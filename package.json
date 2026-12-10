@@ -8,7 +8,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "check:specs": "tsx scripts/check-spec-ids.ts",
-    "test": "tsx --test tests/*.test.ts",
+    "test": "tsx --test tests/*.test.ts tests/*.test.mjs",
     "test:e2e": "playwright test",
     "calibrate": "tsx scripts/calibrate.ts",
     "tax-sweep": "tsx scripts/tax-sweep.ts"
