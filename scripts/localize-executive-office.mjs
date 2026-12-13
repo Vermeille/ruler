@@ -50,7 +50,7 @@ const renderHooks = [
   ['maxlength:"3000",placeholder:A(g)', 'placeholder:A(g)'],
   ['if(!Array.isArray(o)||o.length>40)throw new Error("Review up to 40 clauses in one draft.");', 'if(!Array.isArray(o))throw new Error("Invalid draft clauses.");'],
   ['if(!Array.isArray(t.actions)||t.actions.length>20)throw new Error("A law may describe up to 20 measures.");', 'if(!Array.isArray(t.actions))throw new Error("Invalid draft actions.");'],
-  ['ke.value&&A(l)?(C(),R("div",hle', 'ke.value&&A(c)?.proposal?.recordOnly?w("blockquote",{translate:"no"},I(A(a)),1):null,ke.value&&A(l)?(C(),R("div",hle'],
+  ['ke.value&&A(l)?(C(),R("div",hle', 'ke.value&&A(c)?.proposal?.recordOnly?(C(),R("blockquote",{key:"written-law",translate:"no"},I(A(a)),1)):G("",!0),ke.value&&A(l)?(C(),R("div",hle'],
   ['R("blockquote",lie,I(e.law.original),1)', 'R("blockquote",{...lie,translate:"no"},I(e.law.original),1)'],
   // Filing the exact wording uses the same preview, signature, register and save path.
   ['function ST(e,t,o=e.model.tick){const n=',
