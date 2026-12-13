@@ -86,6 +86,7 @@ function writeText(node, source, owner) {
 }
 
 export function insert(node, owner) {
+  if (node.nodeType === Node.ELEMENT_NODE && node.matches('[translate="no"]')) staticNode(node, node);
   if (node.nodeType === Node.TEXT_NODE) writeText(node, textSources.get(node) ?? node.nodeValue, owner.nodeType === Node.ELEMENT_NODE ? owner : undefined);
 }
 
@@ -159,3 +160,6 @@ export function select(event) {
     for (const [name, source] of attributeSources.get(node) ?? []) node.setAttribute(name, translate(source));
   }
 }
+
+export { writtenLaw, isWrittenLaw } from './written-law.mjs';
+export { reconcileDraft, askForEffects } from './draft-reply.mjs';

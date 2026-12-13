@@ -49,8 +49,8 @@ async function requestBody(request) {
 
 function validate(operation, body) {
   if (operation === 'draft') {
-    if (typeof body.draft !== 'string' || !body.draft.trim() || body.draft.length > 3000 || !isRecord(body.country)) {
-      throw new RequestError(400, 'A draft of up to 3,000 characters and its country context are required.');
+    if (typeof body.draft !== 'string' || !body.draft.trim() || !isRecord(body.country)) {
+      throw new RequestError(400, 'Provide the law text and its country context.');
     }
     return;
   }

@@ -46,6 +46,16 @@ test('Clerk output represents independent ready and pending clauses with the rec
   assert.equal(prompt.instructions.includes(writtenLaw), false);
 });
 
+test('multiple written clauses can establish the terms of a single effect', () => {
+  const { schema, instructions } = clerkPrompt('draft', {});
+  const clauses = ['Set income tax to 20%.', 'This change runs for three months.'].map(source => ({
+    source, status: 'exact', targets: [{ kind: 'action', index: 0 }], requires: [], note: null,
+  }));
+  assert.ok(matches(schema, { ...draft, clauses }));
+  assert.match(instructions, /Anchor every proposed measure in the draft/);
+  assert.match(instructions, /Multiple clauses can target the same effect/);
+});
+
 test('the draft schema distinguishes allowances from separately signed currency issuance', () => {
   const prompt = clerkPrompt('draft', {});
   const scope = { kind: 'national' };
@@ -62,6 +72,94 @@ test('the draft schema distinguishes allowances from separately signed currency 
   assert.ok(matches(prompt.schema, { ...draft, actions }));
   assert.equal(matches(prompt.schema, { ...draft, actions: [{ ...actions[1], measure: { ...actions[1].measure, monthlyCap: null } }] }), false);
   assert.match(prompt.instructions, /Never infer issuance/);
+});
+
+const localProgram = {
+  kind: 'ruleProgram', label: 'Umbrella repair visits', scope: { kind: 'cells', ids: [7] },
+  population: 'all', industries: [], operations: [],
+};
+const declaration = {
+  id: 'umbrella-repair', label: 'Umbrella repair', providerSector: 'services',
+  baseDemand: 0.1, basePrice: 3, hoursPerVisit: 0.5,
+};
+const quoteChange = { op: 'mul', target: 'price', industry: 'umbrella-repair', value: 0.5 };
+
+test('Clerk can register a private industry and express a separately timed quote adjustment', () => {
+  const prompt = clerkPrompt('draft', {});
+  const founding = 'Let studios in Bamfield repair umbrellas at a starting quote of 3 crowns.';
+  const trial = 'For two months, halve the umbrella-repair quote in Bamfield.';
+  const proposal = {
+    ...draft, title: 'Umbrella repair in Bamfield',
+    actions: [
+      { type: 'proxyLaw', id: 'repair-register', measure: { ...localProgram, industries: [declaration] }, months: null },
+      { type: 'proxyLaw', id: 'repair-trial', measure: { ...localProgram, operations: [quoteChange] }, months: 2 },
+    ],
+    clauses: [
+      { source: founding, status: 'adapted', targets: [{ kind: 'action', index: 0 }], requires: [], note: 'Assumes 0.1 visits per resident per month and 0.5 staff hours per visit.' },
+      { source: trial, status: 'exact', targets: [{ kind: 'action', index: 1 }], requires: [0], note: null },
+    ],
+  };
+  assert.ok(matches(prompt.schema, proposal));
+  const { clauses: omittedClauses, ...offer } = proposal;
+  const dispatch = clerkPrompt('dispatch', {});
+  assert.ok(matches(dispatch.schema, {
+    line: '', offer, headline: '', article: '', meme: '', evidenceIds: [], recordedLine: true, recordedEdition: true,
+  }));
+  assert.match(prompt.instructions, /persists after expiry or repeal/);
+  assert.match(prompt.instructions, /State each assumption and its units/);
+  for (const industry of [{ ...declaration, providerSector: 'umbrellaRepair' }, { ...declaration, basePrice: 'free' }, { ...declaration, workers: 30 }]) {
+    const [action] = proposal.actions;
+    assert.equal(matches(prompt.schema, { ...proposal, actions: [{ ...action, measure: { ...action.measure, industries: [industry] } }] }), false);
+  }
+});
+
+test('rule program schema composes observed triggers, measured transfers and cohort arithmetic', () => {
+  const { schema, instructions } = clerkPrompt('draft', {});
+  const transfer = {
+    op: 'transfer', from: 'local', to: 'treasury', basis: 'borderExports', rate: 0.03, monthlyCap: 50,
+    baseAdjustments: [{ op: 'add', value: -20 }],
+  };
+  const condition = { metric: 'stapleCoverage', comparison: 'below', threshold: 0.8, consecutive: 3 };
+  const proposal = measure => ({ ...draft, actions: [{ type: 'proxyLaw', id: 'market-rule', measure, months: null }] });
+  assert.ok(matches(schema, proposal({ ...localProgram, operations: [transfer], condition })));
+  assert.ok(matches(schema, proposal({
+    ...localProgram, population: { lifeStages: ['adult', 'senior'] }, operations: [
+      { op: 'transfer', from: 'treasury', to: 'local', basis: 'residents', rate: 2, monthlyCap: null },
+      { op: 'set', target: 'demand', industry: 'umbrella-repair', value: 0.1 },
+      { op: 'mul', target: 'fertility', value: 1.1 },
+    ],
+  })));
+  for (const operations of [
+    [{ ...transfer, to: 'local' }],
+    [{ ...transfer, basis: 'gdp' }],
+    [{ ...transfer, rate: '3%' }],
+    [{ ...transfer, baseAdjustments: null }],
+    [{ ...transfer, baseAdjustments: [{ op: 'subtract', value: 20 }] }],
+    [{ ...quoteChange, target: 'fertility' }],
+    [{ op: 'set', target: 'demand', value: 1 }],
+    [{ op: 'set', target: 'approval', value: 1 }],
+  ]) {
+    assert.equal(matches(schema, proposal({ ...localProgram, operations })), false);
+  }
+  for (const badCondition of [null, { ...condition, consecutive: null }, { ...condition, comparison: 'atMost' }]) {
+    assert.equal(matches(schema, proposal({ ...localProgram, operations: [transfer], condition: badCondition })), false);
+  }
+  assert.match(instructions, /prior settled local readings/);
+  assert.match(instructions, /limited by the source balance/);
+});
+
+test('an unresolved industry choice can ask a question without a placeholder measure', () => {
+  const { schema, instructions } = clerkPrompt('draft', {});
+  const source = 'Cut the quote at the umbrella shop in half.';
+  assert.ok(matches(schema, {
+    ...draft, title: 'Umbrella shop quote', actions: [], question: 'Which registered industry should receive the new price?', questionKind: 'choice',
+    clauses: [
+      { source, status: 'pending', targets: [], requires: [], note: 'The place and registered industry are unclear.' },
+      { ...draft.clauses[0], status: 'pending', targets: [], note: 'The tax clause is on hold until you answer.' },
+    ],
+  }));
+  assert.match(instructions, /In a clarification reply use actions \[\], temporary null, grainPurchase null and reviewAfter null/);
+  assert.match(instructions, /Mark every operative clause pending with no targets/);
 });
 
 test('dispatch and press keep distinct response shapes and require evidence fields', () => {

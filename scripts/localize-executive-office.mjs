@@ -30,6 +30,39 @@ const modules = await Promise.all(names.map(async name => ({ name, content: awai
 // Hook the recovered Vue runtime's DOM operations. The VNodes and the game
 // continue to use their original English data, including saved values and IDs.
 const renderHooks = [
+  ['if(Qe.value)throw xn;if($n=', 'if(Qe.value)throw xn;if(st?.questionKind==="choice"&&st.question){an=cp(Z,officeLocale.askForEffects(re,st.question,officeLocale.language()==="fr"))}else if($n='],
+  ['sn=st=>ese(Z,re,st,ae,Qe.value?"offline":"clerk")',
+    'sn=st=>ese(Z,re,Qe.value?st:officeLocale.reconcileDraft(st),ae,Qe.value?"offline":"clerk")'],
+  ['!Qe.value&&an.question&&($n=', '!Qe.value&&an.question&&an.proposal.questionKind!=="choice"&&($n='],
+  ['an=Nj(re,an,sn(xn))', 'try{an=Nj(re,an,sn(xn))}catch(validation){if(!an)an=cp(Z,officeLocale.askForEffects(re,xn?.question,officeLocale.language()==="fr"))}'],
+  ['const r=new Set;for(const a of t.actions){const l=wy(a);',
+    'const available=new Set(n),claim=key=>{if(!available.has(key))return false;n.delete(key);return true};const r=new Set;for(const a of t.actions){const l=wy(a);'],
+  ['&&n.delete(`action:${h.index}`)', '&&claim(`action:${h.index}`)'],
+  ['&&n.delete(h.kind)', '&&claim(h.kind)'],
+  ['Jt&&(l0(Z.game,tt,Jt.proposal,', 'Jt&&!Jt.proposal.recordOnly&&(l0(Z.game,tt,Jt.proposal,'],
+  ['detail:`Signed in ${ie(f)}. The law register contains the original draft and the complete enacted terms.`',
+    'detail:s.recordOnly?"The wording enters the law register. This signature applies no simulation effects.":`Signed in ${ie(f)}. The law register contains the original draft and the complete enacted terms.`'],
+  ['const s0=3e3;', 'const s0=Infinity;'],
+  ['const BO="/__commonwealth/",wv=3e3;', 'const BO="/__commonwealth/";'],
+  ['if(!re.trim()||re.length>wv){te.value="Write a law under 3,000 characters for the clerk to read.";return}', 'if(!re.trim())return;'],
+  ['Se(Jt.length<=wv?Jt:tt.title)', 'Se(Jt)'],
+  ['tt=re.draft.slice(0,wv)', 'tt=re.draft'],
+  ['maxlength:"3000",placeholder:A(g)', 'placeholder:A(g)'],
+  ['if(!Array.isArray(o)||o.length>40)throw new Error("Review up to 40 clauses in one draft.");', 'if(!Array.isArray(o))throw new Error("Invalid draft clauses.");'],
+  ['if(!Array.isArray(t.actions)||t.actions.length>20)throw new Error("A law may describe up to 20 measures.");', 'if(!Array.isArray(t.actions))throw new Error("Invalid draft actions.");'],
+  ['ke.value&&A(l)?(C(),R("div",hle', 'ke.value&&A(c)?.proposal?.recordOnly?w("blockquote",{translate:"no"},I(A(a)),1):null,ke.value&&A(l)?(C(),R("div",hle'],
+  ['R("blockquote",lie,I(e.law.original),1)', 'R("blockquote",{...lie,translate:"no"},I(e.law.original),1)'],
+  // Filing the exact wording uses the same preview, signature, register and save path.
+  ['function ST(e,t,o=e.model.tick){const n=',
+    'function ST(e,t,o=e.model.tick){if(officeLocale.isWrittenLaw(t))return {...t,title:lp(t.title,100,"The law’s title")};const n='],
+  ['function IT(e,t,o=e.model.tick,n){const r=',
+    'function IT(e,t,o=e.model.tick,n){if(t.recordOnly)return ["The wording enters the law register. This signature applies no simulation effects."];const r='],
+  ['j2(e,i,r,s);const d=s.actions.length?',
+    'if(!s.recordOnly)j2(e,i,r,s);const d=s.actions.length?'],
+  ['function Ste(e,t){for(let n=',
+    'function Ste(e,t){if(e.proposal?.recordOnly)return;for(let n='],
+  ['w("button",{class:"poc-ink-button",type:"submit",disabled:!st.value',
+    'w("button",{class:"poc-link-button",type:"button",disabled:!A(a).trim()||!!A(h)||A(n).ended,onClick:()=>A(o).prepareDraft(officeLocale.writtenLaw(A(a)),A(l),A(a))},"Review wording only",8,dle),w("button",{class:"poc-ink-button",type:"submit",disabled:!st.value'],
   ['GL={insert:(e,t,o)=>{t.insertBefore(e,o||null)}',
     'GL={insert:(e,t,o)=>{t.insertBefore(e,o||null);officeLocale.insert(e,t)}'],
   ['setText:(e,t)=>{e.nodeValue=t},setElementText:(e,t)=>{e.textContent=t}',
@@ -57,6 +90,14 @@ const renderHooks = [
   ['"ChatGPT unavailable"', '"GPT unavailable"'],
   ['"Connect ChatGPT to ask questions about this report."', '"Connect GPT to ask questions about this report."'],
   ['"Prepared bills work here now. Connect ChatGPT to review a law in your own words."', '"Prepared bills work here now. Connect GPT to review a law in your own words."'],
+  ['let s=Bt(e).replace(Bt(a0(o)),"");if(/^[[{]/u.test(s))return;const a=up(s);',
+    'let s=Bt(officeDraftWording.fiscalWording(e)).replace(Bt(a0(o)),"");if(/^[[{]/u.test(s))return;const a=up(s);'],
+  ['function i6(e,t,o){var u,p,f,h;const n=Bt(t);',
+    'function i6(e,t,o){var u,p,f,h;const n=Bt(officeDraftWording.fiscalWording(t));'],
+  ['m.status==="pending"&&up(Bt(m.source)).some(g=>g.reversion)',
+    'm.status==="pending"&&up(Bt(officeDraftWording.fiscalWording(m.source))).some(g=>g.reversion)'],
+  ['function O1(e,t,o){const n=Bt(t),r=o.filter(h=>h.type==="conditionalTax");',
+    'function O1(e,t,o){const n=Bt(officeDraftWording.conditionalTaxWording(t,o)),r=o.filter(h=>h.type==="conditionalTax");'],
 ];
 for (const [from, to] of renderHooks) bundle = replaceOnce(bundle, from, to);
 
@@ -66,7 +107,7 @@ const revision = createHash('sha256');
 revision.update(bundle);
 for (const { name, content } of modules) revision.update(name).update(content);
 const version = revision.digest('hex').slice(0, 12);
-bundle = `import * as officeLocale from "../i18n/${version}/runtime.js";\n${bundle}`;
+bundle = `import * as officeLocale from "../i18n/${version}/runtime.js";\nimport * as officeDraftWording from "../i18n/${version}/draft-wording.js";\n${bundle}`;
 const outputScript = script.replace(/\.js$/, `-${version}.js`);
 const localizedHtml = replaceOnce(html, `/assets/${script}`, `/assets/${outputScript}`)
   .replace('</head>', '  <link rel="stylesheet" href="/i18n/menu.css">\n</head>');

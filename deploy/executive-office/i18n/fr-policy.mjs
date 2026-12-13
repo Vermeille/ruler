@@ -64,6 +64,8 @@ export default {
   "Describe what should change, where it should happen and when it should take effect. You can combine measures in one bill.": "Précisez ce qui doit changer, où la mesure doit s’appliquer et quand elle doit entrer en vigueur. Vous pouvez réunir plusieurs mesures dans un même projet de loi.",
   "Write your law in your own words…": "Rédigez la loi avec vos propres mots…",
   "← Put down draft": "← Fermer le projet",
+  "Review wording only": "Examiner le texte seul",
+  "The wording enters the law register. This signature applies no simulation effects.": "Le texte sera inscrit au registre des lois. Cette signature n’applique aucun effet à la simulation.",
   "Review draft": "Examiner le projet",
   "Draft review": "Examen du projet",
   "Clerk is reading…": "Le greffier lit le projet…",
